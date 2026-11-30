@@ -1,0 +1,14 @@
+node_modules/
+dist/
+outputs/
+*.zip
+*.7z
+*.log
+*.token
+sessions.json
+.env
+.env.*
+*cookies*.json
+*cookies*.txt
+Thumbs.db
+.DS_Store

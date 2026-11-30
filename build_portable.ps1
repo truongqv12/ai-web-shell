@@ -1,0 +1,130 @@
+﻿param(
+    [switch]$Zip,
+    [string]$Version = "1.0.0"
+)
+
+$ErrorActionPreference = "Stop"
+
+$ShellDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$LocalElectronDist = Join-Path $ShellDir "node_modules\electron\dist"
+$FallbackElectronDist = Join-Path (Split-Path -Parent $ShellDir) "gemini_shell\node_modules\electron\dist"
+$ElectronDist = if (Test-Path (Join-Path $LocalElectronDist "electron.exe")) { $LocalElectronDist } else { $FallbackElectronDist }
+$OutDir = Join-Path $ShellDir "dist\AIWebShell-Portable"
+
+if (-not (Test-Path (Join-Path $ElectronDist "electron.exe"))) {
+    throw "Electron dist not found. Run 'npm install' inside $ShellDir first."
+}
+
+Write-Host "[1/5] Cleaning $OutDir ..."
+$running = Get-Process -Name "AIWebShell" -ErrorAction SilentlyContinue
+if ($running) {
+    Write-Host "      Stopping running AIWebShell process(es) before clean build..."
+    $running | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 1200
+}
+if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
+New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+
+Write-Host "[2/5] Copying single shared Electron runtime from $ElectronDist ..."
+Copy-Item -Path (Join-Path $ElectronDist "*") -Destination $OutDir -Recurse -Force
+Rename-Item -Path (Join-Path $OutDir "electron.exe") -NewName "AIWebShell.exe"
+
+$DefaultAsar = Join-Path $OutDir "resources\default_app.asar"
+if (Test-Path $DefaultAsar) { Remove-Item -Force $DefaultAsar }
+
+Write-Host "[3/5] Installing unified Gemini + ChatGPT app into resources\app ..."
+$AppDir = Join-Path $OutDir "resources\app"
+New-Item -ItemType Directory -Path (Join-Path $AppDir "src\providers") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $AppDir "assets") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\gemini") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\chatgpt") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\packs") -Force | Out-Null
+
+Copy-Item -Path (Join-Path $ShellDir "src\*") -Destination (Join-Path $AppDir "src") -Recurse -Force
+Copy-Item -Path (Join-Path $ShellDir "assets\*") -Destination (Join-Path $AppDir "assets") -Recurse -Force
+
+$PkgJson = @{
+    name        = "ai-web-shell"
+    version     = $Version
+    description = "AI Web Shell — Unified Portable CLI & Lazy-Load Engine (Gemini Ultra + ChatGPT Projects)"
+    main        = "src/main.js"
+    private     = $true
+} | ConvertTo-Json -Depth 4
+Set-Content -Path (Join-Path $AppDir "package.json") -Value $PkgJson -Encoding UTF8
+
+Write-Host "[4/5] Creating unified CLI launcher, installer & bundled skill ..."
+
+$StartCmd = @"
+@echo off
+cd /d "%~dp0"
+start "" "%~dp0AIWebShell.exe" %*
+"@
+Set-Content -Path (Join-Path $OutDir "START_AI_SHELL.cmd") -Value $StartCmd -Encoding ASCII
+
+$CliCmd = @"
+@echo off
+chcp 65001 >nul
+set "ELECTRON_RUN_AS_NODE=1"
+set "AI_SHELL_EXE=%~dp0AIWebShell.exe"
+"%~dp0AIWebShell.exe" "%~dp0resources\app\src\cli.js" %*
+"@
+Set-Content -Path (Join-Path $OutDir "ai-cli.cmd") -Value $CliCmd -Encoding ASCII
+
+$InstallerSrc = Join-Path $ShellDir "install.ps1"
+if (Test-Path $InstallerSrc) {
+    Copy-Item -Path $InstallerSrc -Destination (Join-Path $OutDir "install.ps1") -Force
+}
+
+$RepoSkillSrc = Join-Path $ShellDir "skill\ai-web-shell\SKILL.md"
+$UserSkillSrc = Join-Path $env:USERPROFILE ".gemini\config\skills\ai-web-shell\SKILL.md"
+$SkillSrc = if (Test-Path $UserSkillSrc) { $UserSkillSrc } else { $RepoSkillSrc }
+if (Test-Path $SkillSrc) {
+    $SkillDstDir = Join-Path $OutDir "skill\ai-web-shell"
+    New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
+    Copy-Item -Path $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
+    # Also keep repo copy in sync when building from dev machine
+    $RepoSkillDir = Join-Path $ShellDir "skill\ai-web-shell"
+    New-Item -ItemType Directory -Path $RepoSkillDir -Force | Out-Null
+    if ($SkillSrc -ne $RepoSkillSrc) {
+        Copy-Item -Path $SkillSrc -Destination $RepoSkillSrc -Force
+    }
+}
+
+$PortableReadme = @"
+=== AI Web Shell v$Version (Unified Portable CLI — Gemini Ultra + ChatGPT Projects) ===
+
+- Zero Node.js / Zero Python / Zero MCP startup overhead.
+- Lazy-load: unused provider = 0 MB RAM; 2-hour keep-warm + auto RAM hygiene.
+- Independent persistent sessions stored locally in %APPDATA%\ai-web-shell\ (never inside this folder).
+
+Quick Install on a New Windows PC:
+1. Extract 'AIWebShell-Portable' anywhere (e.g. C:\Tools\AIWebShell-Portable or %LOCALAPPDATA%\AIWebShell).
+2. Right-click -> Run with PowerShell (or run in terminal):
+     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
+   (Sets AI_CLI env var, adds folder to User PATH, and links skill to .gemini / .claude / .codex / .agents).
+3. Run 'START_AI_SHELL.cmd' to sign in or import cookies for Gemini & ChatGPT (1 time only).
+
+Quick Examples:
+  ai-cli.cmd status --start
+  ai-cli.cmd warm all
+  ai-cli.cmd chatgpt run --pack .\src --compress --prompt-file review.txt --out-md review.md
+  ai-cli.cmd gemini run --pack .\src --compress --prompt-file review.txt --out-md review.md
+  ai-cli.cmd chatgpt run --mode image "A minimalist studio product shot"
+  ai-cli.cmd chatgpt projects
+  ai-cli.cmd sessions
+  ai-cli.cmd quit
+"@
+Set-Content -Path (Join-Path $OutDir "README_PORTABLE.txt") -Value $PortableReadme -Encoding UTF8
+
+Write-Host "[5/5] Verifying bundle size ..."
+$SizeMb = [math]::Round(((Get-ChildItem -Path $OutDir -Recurse -File | Measure-Object -Property Length -Sum).Sum / 1MB), 1)
+Write-Host "PORTABLE_BUILD_OK: $OutDir ($SizeMb MB)"
+
+if ($Zip) {
+    $ZipPath = Join-Path $ShellDir "dist\AIWebShell-Portable-v$Version-win-x64.zip"
+    if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
+    Write-Host "[ZIP] Creating clean release archive: $ZipPath ..."
+    Compress-Archive -Path $OutDir -DestinationPath $ZipPath -CompressionLevel Optimal
+    $ZipMb = [math]::Round(((Get-Item $ZipPath).Length / 1MB), 1)
+    Write-Host "RELEASE_ZIP_OK: $ZipPath ($ZipMb MB)"
+}

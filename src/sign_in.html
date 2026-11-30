@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <title>AI Web Shell — Đăng nhập &amp; Nạp Cookie (Gemini + ChatGPT)</title>
+  <style>
+    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #14161a; color: #eceff4; margin: 0; padding: 22px; }
+    .card { max-width: 610px; margin: 0 auto; background: #1d2026; border: 1px solid #323842; border-radius: 14px; padding: 20px; }
+    h2 { margin: 0 0 10px; font-size: 18px; }
+    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
+    .tab { flex: 1; padding: 9px; border-radius: 8px; border: 1px solid #3c434f; background: #262a33; color: #cfd6e2; font-weight: 600; cursor: pointer; }
+    .tab.active-gemini { background: #1a3a6b; border-color: #4285f4; color: #fff; }
+    .tab.active-chatgpt { background: #0f4739; border-color: #10a37f; color: #fff; }
+    p { margin: 0 0 12px; color: #b6becb; font-size: 13px; line-height: 1.5; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+    button { border: 0; border-radius: 8px; padding: 9px 13px; cursor: pointer; font-weight: 600; font-size: 13px; }
+    .primary { background: #4285f4; color: #fff; }
+    .primary.chatgpt { background: #10a37f; }
+    .secondary { background: #2d323d; color: #eceff4; }
+    textarea { width: 100%; height: 150px; box-sizing: border-box; background: #121418; color: #eceff4; border: 1px solid #3b424e; border-radius: 8px; padding: 10px; font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
+    .status { margin-top: 10px; font-size: 13px; min-height: 20px; }
+    .ok { color: #7ee787; }
+    .err { color: #f87171; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>AI Web Shell — Quản lý Phiên Đăng Nhập</h2>
+    <div class="tabs">
+      <button class="tab active-gemini" id="tab-gemini">Gemini Ultra (persist:gemini)</button>
+      <button class="tab" id="tab-chatgpt">ChatGPT + Projects (persist:chatgpt)</button>
+    </div>
+    <p id="hint"></p>
+    <div class="row">
+      <button class="secondary" id="btn-show">Mở cửa sổ trình duyệt trong app</button>
+      <button class="secondary" id="btn-open">Mở trên Chrome ngoài</button>
+      <input type="file" id="file-input" accept=".json,.txt,application/json,text/plain" style="display:none" />
+      <button class="secondary" id="btn-file">Chọn file .txt / .json</button>
+    </div>
+    <textarea id="box" placeholder="Dán Netscape cookies.txt hoặc Cookie-Editor JSON tại đây..."></textarea>
+    <div class="row" style="margin-top: 12px; margin-bottom: 0;">
+      <button class="primary" id="btn-import">Nạp Cookie &amp; Kích hoạt phiên</button>
+      <button class="secondary" id="btn-close">Đóng</button>
+    </div>
+    <div class="status" id="status"></div>
+  </div>
+  <script>
+    let current = "gemini";
+    const tabG = document.getElementById("tab-gemini");
+    const tabC = document.getElementById("tab-chatgpt");
+    const hint = document.getElementById("hint");
+    const box = document.getElementById("box");
+    const btnImp = document.getElementById("btn-import");
+    const statusEl = document.getElementById("status");
+
+    function render() {
+      tabG.className = current === "gemini" ? "tab active-gemini" : "tab";
+      tabC.className = current === "chatgpt" ? "tab active-chatgpt" : "tab";
+      btnImp.className = current === "chatgpt" ? "primary chatgpt" : "primary";
+      hint.innerHTML =
+        current === "gemini"
+          ? "<b>Gemini bền dài hạn:</b> Mở cửa sổ <b>Chrome Ẩn danh</b> → đăng nhập Google 1 lần → xuất cookie từ <code>https://accounts.google.com/robots.txt</code> và <code>https://gemini.google.com/app</code> → nạp lần lượt cả 2 vào đây rồi đóng cửa sổ Ẩn danh (không bấm Đăng xuất)."
+          : "<b>ChatGPT + Projects:</b> Bạn có thể bấm <b>Mở cửa sổ trình duyệt trong app</b> để đăng nhập trực tiếp bằng Email/OTP (và xác minh Cloudflare nếu hiện), HOẶC nạp file cookie (<code>.txt</code> / <code>.json</code>) của <code>https://chatgpt.com</code> từ cửa sổ Ẩn danh.";
+    }
+    render();
+
+    tabG.onclick = () => { current = "gemini"; statusEl.textContent = ""; render(); };
+    tabC.onclick = () => { current = "chatgpt"; statusEl.textContent = ""; render(); };
+    document.getElementById("btn-show").onclick = () => window.aiShellAuth.showWindow(current);
+    document.getElementById("btn-open").onclick = () => window.aiShellAuth.openExternal(current);
+    document.getElementById("btn-close").onclick = () => window.aiShellAuth.closeDialog();
+    document.getElementById("btn-file").onclick = () => document.getElementById("file-input").click();
+    document.getElementById("file-input").onchange = async (e) => {
+      const f = e.target.files[0];
+      if (f) box.value = await f.text();
+    };
+    btnImp.onclick = async () => {
+      statusEl.className = "status";
+      statusEl.textContent = `Đang nạp cookie vào persist:${current}...`;
+      try {
+        const res = await window.aiShellAuth.importCookies(current, box.value);
+        statusEl.className = res.signed_in ? "status ok" : "status err";
+        const extra =
+          current === "gemini"
+            ? res.session_durability === "long_lived_rotatable"
+              ? " (Đủ LSID — tự gia hạn dài hạn!)"
+              : " (Nên nạp thêm accounts.google.com/robots.txt để tự gia hạn)"
+            : res.blocked_reason
+              ? ` (${res.blocked_reason})`
+              : "";
+        statusEl.textContent = res.signed_in
+          ? `Đã nạp ${res.imported} cookie — Đăng nhập ${current.toUpperCase()} thành công!${extra}`
+          : `Đã nạp ${res.imported} cookie (chưa thấy phiên đăng nhập).${extra}`;
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = String(err.message || err);
+      }
+    };
+  </script>
+</body>
+</html>

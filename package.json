@@ -1,0 +1,15 @@
+{
+  "name": "ai-web-shell",
+  "version": "1.0.0",
+  "description": "Unified Single-Binary Portable AI Web Shell & CLI for Gemini Ultra + ChatGPT Projects (Models, Thinking Effort, Images, Veo Video, Deep Research, Code Packer)",
+  "main": "src/main.js",
+  "private": true,
+  "scripts": {
+    "start": "electron .",
+    "build:portable": "powershell -NoProfile -ExecutionPolicy Bypass -File build_portable.ps1",
+    "build:release": "powershell -NoProfile -ExecutionPolicy Bypass -File build_portable.ps1 -Zip"
+  },
+  "devDependencies": {
+    "electron": "45.3.4"
+  }
+}

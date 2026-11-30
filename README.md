@@ -1,6 +1,6 @@
 # AI Web Shell (`ai-cli`)
 
-Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **Gemini Web (Ultra/Pro)** and **ChatGPT Web (GPT-6.2 + Projects)** — designed for AI coding agents (Antigravity, Claude Code, Codex) with **0 ms MCP startup overhead**.
+Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **Gemini Web (Ultra/Pro)** and **ChatGPT Web (GPT-6.2 + Projects)** — designed for AI coding agents (**Antigravity, Claude Code, Codex, Cursor**) with **0 ms MCP startup overhead**.
 
 ## Key Features
 - **1 Binary, 2 Providers (`persist:gemini` + `persist:chatgpt`)**: Lazy-load architecture (0 MB RAM for unused provider), 3-tier RAM hygiene, crash watchdogs, 2-hour keep-warm (`ai-cli warm all`).
@@ -13,19 +13,39 @@ Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **
 - **Async Session Store (`sessions` & `fetch` & `--out-md`)**: Every `submit`/`run` persists `{ job_id, chat_url, conversation_id, status }` to `%APPDATA%\ai-web-shell\sessions.json` and returns structured `timed_out: true` JSON with `chat_url` instead of losing long jobs.
 - **Full Media & Research**: Multi-ref images (up to 10 files on Gemini), Veo video + `.mp4+.jpg` motion transfer, Lyria music, Gemini & ChatGPT Deep Research (including nested `skybridge` iframe extraction).
 
-## Quick Install (Prebuilt Portable Release)
-1. Download & extract `AIWebShell-Portable-v1.0.0-win-x64.zip` anywhere on Windows.
-2. Run once:
-   ```powershell
-   powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   ```
-   This sets `AI_CLI`, adds the folder to User `PATH`, and installs/links `skill/ai-web-shell/SKILL.md` to `.gemini`, `.claude`, `.codex`, and `.agents`.
-3. Launch `START_AI_SHELL.cmd` once to sign in or import cookies for Gemini and/or ChatGPT.
+---
+
+## Install on Windows (App + CLI + Skill)
+
+### Option 1: 1-Line PowerShell Install (Recommended — installs Binary + PATH + Skill)
+```powershell
+irm https://raw.githubusercontent.com/truongqv12/ai-web-shell/main/install.ps1 | iex
+```
+Automatically downloads the latest `AIWebShell-Portable-*-win-x64.zip` from GitHub Releases into `%LOCALAPPDATA%\AIWebShell`, sets `AI_CLI` & `PATH`, and installs/links the **`ai-web-shell`** skill to **Antigravity (`.gemini`), Claude Code (`.claude`), Codex (`.codex`), Cursor (`.cursor`), and `.agents`**.
+
+### Option 2: Manual Portable ZIP Download
+1. Download `AIWebShell-Portable-v1.0.0-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
+2. Extract anywhere (e.g. `C:\Tools\AIWebShell`).
+3. Double-click **`INSTALL.cmd`** (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`).
+4. Launch **`START_AI_SHELL.cmd`** once to sign in or import cookies for Gemini and/or ChatGPT.
+
+### Option 3: Install Only the Agent Skill (`skills/ai-web-shell`)
+If you already installed the portable binary (or want to update the skill independently):
+```powershell
+# Universal Agent Skills CLI (Antigravity, Claude Code, Codex, Cursor, etc.)
+npx skills add truongqv12/ai-web-shell
+```
+Or from inside the extracted folder / cloned repo:
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkillOnly
+```
+
+---
 
 ## Build From Source (Windows)
 ```powershell
-git clone <your-repo-url>
-cd ai_web_shell
+git clone https://github.com/truongqv12/ai-web-shell.git
+cd ai-web-shell
 npm install
 npm run build:release
 ```

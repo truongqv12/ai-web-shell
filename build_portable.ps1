@@ -52,7 +52,7 @@ $PkgJson = @{
 } | ConvertTo-Json -Depth 4
 Set-Content -Path (Join-Path $AppDir "package.json") -Value $PkgJson -Encoding UTF8
 
-Write-Host "[4/5] Creating unified CLI launcher, installer & bundled skill ..."
+Write-Host "[4/5] Creating unified CLI launcher, 1-click installer & bundled skill ..."
 
 $StartCmd = @"
 @echo off
@@ -70,20 +70,29 @@ set "AI_SHELL_EXE=%~dp0AIWebShell.exe"
 "@
 Set-Content -Path (Join-Path $OutDir "ai-cli.cmd") -Value $CliCmd -Encoding ASCII
 
+$InstallCmd = @"
+@echo off
+cd /d "%~dp0"
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0install.ps1" %*
+echo.
+pause
+"@
+Set-Content -Path (Join-Path $OutDir "INSTALL.cmd") -Value $InstallCmd -Encoding ASCII
+
 $InstallerSrc = Join-Path $ShellDir "install.ps1"
 if (Test-Path $InstallerSrc) {
     Copy-Item -Path $InstallerSrc -Destination (Join-Path $OutDir "install.ps1") -Force
 }
 
-$RepoSkillSrc = Join-Path $ShellDir "skill\ai-web-shell\SKILL.md"
+$RepoSkillSrc = Join-Path $ShellDir "skills\ai-web-shell\SKILL.md"
 $UserSkillSrc = Join-Path $env:USERPROFILE ".gemini\config\skills\ai-web-shell\SKILL.md"
 $SkillSrc = if (Test-Path $UserSkillSrc) { $UserSkillSrc } else { $RepoSkillSrc }
 if (Test-Path $SkillSrc) {
-    $SkillDstDir = Join-Path $OutDir "skill\ai-web-shell"
+    $SkillDstDir = Join-Path $OutDir "skills\ai-web-shell"
     New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
     Copy-Item -Path $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
-    # Also keep repo copy in sync when building from dev machine
-    $RepoSkillDir = Join-Path $ShellDir "skill\ai-web-shell"
+    # Keep repo copy in sync when building from dev machine
+    $RepoSkillDir = Join-Path $ShellDir "skills\ai-web-shell"
     New-Item -ItemType Directory -Path $RepoSkillDir -Force | Out-Null
     if ($SkillSrc -ne $RepoSkillSrc) {
         Copy-Item -Path $SkillSrc -Destination $RepoSkillSrc -Force
@@ -98,21 +107,21 @@ $PortableReadme = @"
 - Independent persistent sessions stored locally in %APPDATA%\ai-web-shell\ (never inside this folder).
 
 Quick Install on a New Windows PC:
-1. Extract 'AIWebShell-Portable' anywhere (e.g. C:\Tools\AIWebShell-Portable or %LOCALAPPDATA%\AIWebShell).
-2. Right-click -> Run with PowerShell (or run in terminal):
-     powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
-   (Sets AI_CLI env var, adds folder to User PATH, and links skill to .gemini / .claude / .codex / .agents).
+1. Extract 'AIWebShell-Portable' anywhere (e.g. C:\Tools\AIWebShell or %LOCALAPPDATA%\AIWebShell).
+2. Double-click 'INSTALL.cmd' (or run 'powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1').
+   -> Sets AI_CLI env var, adds folder to User PATH, and installs/links 'ai-web-shell' skill
+      to Antigravity (.gemini), Claude Code (.claude), Codex (.codex), Cursor (.cursor), and .agents.
 3. Run 'START_AI_SHELL.cmd' to sign in or import cookies for Gemini & ChatGPT (1 time only).
 
 Quick Examples:
-  ai-cli.cmd status --start
-  ai-cli.cmd warm all
-  ai-cli.cmd chatgpt run --pack .\src --compress --prompt-file review.txt --out-md review.md
-  ai-cli.cmd gemini run --pack .\src --compress --prompt-file review.txt --out-md review.md
-  ai-cli.cmd chatgpt run --mode image "A minimalist studio product shot"
-  ai-cli.cmd chatgpt projects
-  ai-cli.cmd sessions
-  ai-cli.cmd quit
+  ai-cli status --start
+  ai-cli warm all
+  ai-cli chatgpt run --pack .\src --compress --prompt-file review.txt --out-md review.md
+  ai-cli gemini run --pack .\src --compress --prompt-file review.txt --out-md review.md
+  ai-cli chatgpt run --mode image "A minimalist studio product shot"
+  ai-cli chatgpt projects
+  ai-cli sessions
+  ai-cli quit
 "@
 Set-Content -Path (Join-Path $OutDir "README_PORTABLE.txt") -Value $PortableReadme -Encoding UTF8
 

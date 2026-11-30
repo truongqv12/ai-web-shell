@@ -47,11 +47,11 @@ const EFFORT_DISPLAY_NAMES = Object.freeze({
   2: "High",
 });
 
-// Tools inside "+" popover (button[aria-label="Add files and more"] -> div.vertical-scroll-fade-mask button)
+// Tools inside "+" popover (button[data-testid="composer-plus-btn"] / button[aria-label="Add files and more"] -> popover menu)
 const TOOL_SPECS = Object.freeze({
   chat: null,
-  image: { labels: ["Create image", "Tạo hình ảnh"] },
-  search: { labels: ["Web search", "Tìm kiếm trên web"] },
+  image: { labels: ["Create image", "Tạo hình ảnh", "Tạo ảnh"] },
+  search: { labels: ["Web search", "Tìm kiếm trên web", "Tìm kiếm web"] },
   deep_research: { labels: ["Deep research", "Nghiên cứu sâu"] },
 });
 

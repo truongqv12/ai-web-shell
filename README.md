@@ -24,7 +24,7 @@ irm https://raw.githubusercontent.com/truongqv12/ai-web-shell/main/install.ps1 |
 Automatically downloads the latest `AIWebShell-Portable-*-win-x64.zip` from GitHub Releases into `%LOCALAPPDATA%\AIWebShell`, sets `AI_CLI` & `PATH`, and installs/links the **`ai-web-shell`** skill to **Antigravity (`.gemini`), Claude Code (`.claude`), Codex (`.codex`), Cursor (`.cursor`), and `.agents`**.
 
 ### Option 2: Manual Portable ZIP Download
-1. Download `AIWebShell-Portable-v1.0.0-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
+1. Download `AIWebShell-Portable-v1.0.1-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
 2. Extract anywhere (e.g. `C:\Tools\AIWebShell`).
 3. Double-click **`INSTALL.cmd`** (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`).
 4. Launch **`START_AI_SHELL.cmd`** once to sign in or import cookies for Gemini and/or ChatGPT.
@@ -51,7 +51,7 @@ npm run build:release
 ```
 Outputs:
 - `dist\AIWebShell-Portable\`
-- `dist\AIWebShell-Portable-v1.0.0-win-x64.zip`
+- `dist\AIWebShell-Portable-v1.0.1-win-x64.zip`
 
 ## Security & Session Privacy
 - Cookies, Chromium profiles, `loopback.token`, and `sessions.json` are stored exclusively in `%APPDATA%\ai-web-shell\` (encrypted by Windows DPAPI per user/machine) and are never included in Git or release archives.

@@ -23,6 +23,92 @@ const TRUSTED_AUTH_HOSTS = new Set([
   "login.microsoftonline.com",
 ]);
 
+// Locale-agnostic (EN + VI + structural) in-page DOM finders for ChatGPT Web 2026
+const FIND_MODEL_BUTTON_EXPR = `(() => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const direct = [
+    document.querySelector('button[data-testid="model-switcher-dropdown-button"]'),
+    document.querySelector('button[aria-label="Select ChatGPT model"]'),
+    ...Array.from(document.querySelectorAll('button[aria-label*="ChatGPT" i][aria-haspopup], button[aria-label*="model" i][aria-haspopup], button[aria-label*="mô hình" i][aria-haspopup]')),
+    ...Array.from(document.querySelectorAll('button[aria-label*="mô hình" i], button[aria-label*="Select ChatGPT" i]')),
+  ].find(isVis);
+  if (direct) return direct;
+  const scopeBtns = Array.from(document.querySelectorAll('form button, main button, header button'));
+  const modelTextRx = /^(?:instant|medium|high|thinking|extended|tức thì|nhanh|trung bình|cao|suy luận|tối đa)$|(?:\\bgpt\\b|\\b6\\.2\\b|\\b5\\.6\\b|\\bsol\\b|\\bchatgpt\\b)/i;
+  return scopeBtns.find((b) => {
+    if (!isVis(b)) return false;
+    if (b.closest('[role="menu"], [role="dialog"]')) return false;
+    const hasPopup = b.hasAttribute('aria-haspopup') || b.hasAttribute('aria-expanded');
+    const txt = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+    return hasPopup && txt.length > 0 && txt.length <= 48 && modelTextRx.test(txt);
+  }) || null;
+})()`;
+
+const FIND_PLUS_BUTTON_EXPR = `(() => {
+  const isVis = (el) => {
+    if (!el) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const direct = [
+    document.querySelector('button[data-testid="composer-plus-btn"]'),
+    document.querySelector('button#composer-plus-btn'),
+    document.querySelector('button[aria-label="Add files and more"]'),
+    document.querySelector('button[aria-label*="Add files" i]'),
+    document.querySelector('button[aria-label*="Thêm tệp" i]'),
+    document.querySelector('button[aria-label*="Đính kèm" i]'),
+    document.querySelector('button[aria-label*="Attach" i]'),
+  ].find(isVis);
+  if (direct) return direct;
+  const form = document.querySelector('form');
+  if (!form) return null;
+  const candidates = Array.from(form.querySelectorAll('button')).filter((b) => {
+    if (!isVis(b)) return false;
+    if (b.type === 'submit') return false;
+    const txt = (b.innerText || '').trim();
+    if (txt.length > 0) return false;
+    const aria = (b.getAttribute('aria-label') || '').toLowerCase();
+    if (/voice|dictat|mic|giọng nói|đọc chính tả|send|gửi|stop|dừng|model|mô hình/.test(aria)) return false;
+    return b.hasAttribute('aria-haspopup') || b.hasAttribute('aria-expanded') || Boolean(b.querySelector('svg'));
+  });
+  candidates.sort((a, b) => a.getBoundingClientRect().left - b.getBoundingClientRect().left);
+  return candidates[0] || null;
+})()`;
+
+const CHECK_AUTH_DOM_EXPR = `(() => {
+  const title = (document.title || '').toLowerCase();
+  const hasCf = Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-stage, .cf-turnstile')) || title.includes('just a moment');
+  const hasProfile = Boolean(
+    document.querySelector(
+      'button[data-testid="profile-button"], button[aria-label="Open profile menu"], button[aria-label*="profile" i], button[aria-label*="hồ sơ" i], button[aria-label*="tài khoản" i]'
+    )
+  );
+  const hasSidebarSections = document.querySelectorAll('button[data-app-action-sidebar-section-toggle]').length > 0;
+  const hasUserNavLinks = Boolean(document.querySelector('nav a[href*="/c/"], nav a[href*="/g/g-p-"], aside a[href*="/c/"], aside a[href*="/g/g-p-"]'));
+  const hasLoginBtn = Boolean(
+    document.querySelector('button[data-testid="login-button"], button[data-testid="welcome-login-button"]')
+  ) || Array.from(document.querySelectorAll('header button, header a, main button, main a')).some((el) => {
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0 && /^(log in|sign in|đăng nhập)$/i.test((el.innerText || '').trim());
+  });
+  const hasComposer = Boolean(document.querySelector('form div.ProseMirror[contenteditable="true"][role="textbox"], form div.ProseMirror[contenteditable="true"]'));
+  const modelBtn = ${FIND_MODEL_BUTTON_EXPR};
+  return {
+    hasCf,
+    hasProfile,
+    hasSidebarSections,
+    hasUserNavLinks,
+    hasLoginBtn,
+    hasComposer,
+    domSignedIn: (hasProfile || hasSidebarSections || hasUserNavLinks) && !hasLoginBtn,
+    activeModelLabel: modelBtn ? (modelBtn.innerText || '').replace(/\\s+/g, ' ').trim() : null,
+  };
+})()`;
+
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
@@ -482,7 +568,7 @@ class ChatGPTWorkerManager {
     if (webContents.isDestroyed()) throw new Error("Main window was destroyed");
     const currentUrl = webContents.getURL() || "";
     if (currentUrl.includes("auth.openai.com") || currentUrl.includes("auth0.openai.com") || currentUrl.includes("login.openai.com")) {
-      throw new Error("AUTH_REQUIRED: ChatGPT requires sign-in. Run 'chatgpt-cli show' to sign in directly or 'chatgpt-cli import-cookies <file>'.");
+      throw new Error("AUTH_REQUIRED: ChatGPT requires sign-in. Run 'ai-cli chatgpt show' to sign in directly or 'ai-cli chatgpt import-cookies <file>'.");
     }
     const blockCheck = await webContents
       .executeJavaScript(
@@ -498,7 +584,7 @@ class ChatGPTWorkerManager {
       )
       .catch(() => null);
     if (blockCheck === "CLOUDFLARE_REQUIRED") {
-      throw new Error("CLOUDFLARE_REQUIRED: Cloudflare verification gate detected. Run 'chatgpt-cli show' and complete verification manually in the visible window.");
+      throw new Error("CLOUDFLARE_REQUIRED: Cloudflare verification gate detected. Run 'ai-cli chatgpt show' and complete verification manually in the visible window.");
     }
   }
 
@@ -608,6 +694,10 @@ class ChatGPTWorkerManager {
     let url = null;
     let blockedReason = null;
 
+    const ses = this.getSession();
+    const chatgptCookies = await ses.cookies.get({ domain: "chatgpt.com" }).catch(() => []);
+    const hasSessionToken = chatgptCookies.some((c) => c.name.includes("next-auth.session-token"));
+
     if (win) {
       url = win.webContents.getURL();
       if (url.includes("auth.openai.com") || url.includes("auth0.openai.com") || url.includes("login.openai.com")) {
@@ -616,40 +706,27 @@ class ChatGPTWorkerManager {
 
       if (!win.webContents.isLoadingMainFrame() && !this.isUnresponsive) {
         const probe = await Promise.race([
-          win.webContents
-            .executeJavaScript(
-              `(() => {
-                const title = (document.title || '').toLowerCase();
-                const hasCf = Boolean(document.querySelector('iframe[src*="challenges.cloudflare.com"], #challenge-stage, .cf-turnstile')) || title.includes('just a moment');
-                const hasProfile = Boolean(document.querySelector('button[aria-label="Open profile menu"]'));
-                const hasProjects = Array.from(document.querySelectorAll('button[data-app-action-sidebar-section-toggle]')).some(b => (b.innerText || '').toLowerCase().includes('project'));
-                const hasLoginBtn = Array.from(document.querySelectorAll('button, a')).some(el => /^(log in|đăng nhập)$/i.test((el.innerText || '').trim()));
-                const hasComposer = Boolean(document.querySelector('form div.ProseMirror[contenteditable="true"][role="textbox"]'));
-                const modelBtn = document.querySelector('button[aria-label="Select ChatGPT model"]');
-                return {
-                  hasCf,
-                  signedIn: (hasProfile || (hasProjects && hasComposer)) && !hasLoginBtn,
-                  hasComposer,
-                  activeModelLabel: modelBtn ? (modelBtn.innerText || '').replace(/\\s+/g, ' ').trim() : null,
-                };
-              })()`,
-              true
-            )
-            .catch(() => null),
+          win.webContents.executeJavaScript(CHECK_AUTH_DOM_EXPR, true).catch(() => null),
           delay(1200).then(() => null),
         ]);
         if (probe) {
           if (probe.hasCf) blockedReason = "CLOUDFLARE_REQUIRED";
-          signedIn = probe.signedIn;
           hasComposer = probe.hasComposer;
           activeModelLabel = probe.activeModelLabel;
+          if (probe.domSignedIn) {
+            signedIn = true;
+          } else if (probe.hasComposer && !probe.hasLoginBtn && hasSessionToken) {
+            // Locale- and collapsed-sidebar-independent ground-truth check via /api/auth/session
+            const tok = await Promise.race([
+              this._getAccessToken(win.webContents).catch(() => ""),
+              delay(1500).then(() => ""),
+            ]);
+            signedIn = Boolean(tok);
+          }
         }
       }
     }
 
-    const ses = this.getSession();
-    const chatgptCookies = await ses.cookies.get({ domain: "chatgpt.com" }).catch(() => []);
-    const hasSessionToken = chatgptCookies.some((c) => c.name.includes("next-auth.session-token"));
     const memory = this.getMemoryMetrics();
 
     return {
@@ -699,6 +776,7 @@ class ChatGPTWorkerManager {
         resetPath = "full_load";
       }
       await this._ensureSignedIn(win);
+      await this.waitForCondition(wc, `Boolean(${FIND_MODEL_BUTTON_EXPR})`, 5000, 150, "warmUp:model_btn").catch(() => false);
       const after = await this.getStatus();
       return {
         ok: true,
@@ -716,22 +794,32 @@ class ChatGPTWorkerManager {
   async _ensureSignedIn(win) {
     const wc = win.webContents;
     await this.assertNotBlocked(wc);
-    const ok = await this.waitForCondition(
+    const state = await this.waitForCondition(
       wc,
       `(() => {
-        const hasProfile = Boolean(document.querySelector('button[aria-label="Open profile menu"]'));
-        const hasComposer = Boolean(document.querySelector('form div.ProseMirror[contenteditable="true"][role="textbox"]'));
-        const hasLoginBtn = Array.from(document.querySelectorAll('button, a')).some(el => /^(log in|đăng nhập)$/i.test((el.innerText || '').trim()));
-        if (hasLoginBtn) return 'AUTH_REQUIRED';
-        return (hasProfile && hasComposer) ? 'SIGNED_IN' : false;
+        const p = ${CHECK_AUTH_DOM_EXPR};
+        if (p.hasLoginBtn) return 'AUTH_REQUIRED';
+        if (p.domSignedIn && p.hasComposer) return 'SIGNED_IN';
+        if (p.hasComposer) return 'CHECK_SESSION';
+        return false;
       })()`,
       25000,
       250,
       "ensureSignedIn"
     ).catch(() => "TIMEOUT");
-    if (ok !== "SIGNED_IN") {
-      throw new Error("AUTH_REQUIRED: Not signed in to ChatGPT. Run 'chatgpt-cli show' to sign in directly or 'chatgpt-cli import-cookies <file>'.");
+
+    if (state === "SIGNED_IN") return;
+
+    if (state === "CHECK_SESSION") {
+      // Ground-truth session verification (100% locale- and collapsed-sidebar-independent)
+      const tok = await this._getAccessToken(wc).catch(() => "");
+      if (tok) return;
+      await delay(1200);
+      const tok2 = await this._getAccessToken(wc, true).catch(() => "");
+      if (tok2) return;
     }
+
+    throw new Error("AUTH_REQUIRED: Not signed in to ChatGPT. Run 'ai-cli chatgpt show' to sign in directly or 'ai-cli chatgpt import-cookies <file>'.");
   }
 
   // ==================== HYBRID IN-BROWSER READ API (FAST, ZERO PAGE RELOAD) ====================
@@ -942,13 +1030,17 @@ class ChatGPTWorkerManager {
     if (low.includes("6.2")) modelId = "6.2";
     else if (low.includes("5.6") || low.includes("sol")) modelId = "5.6";
     else if (/\b6\b/.test(low)) modelId = "6";
-    const effortVal = low.includes("instant") ? 0 : low.includes("medium") ? 1 : low.includes("high") ? 2 : null;
+    const effortVal =
+      /(?:^|[\s·•-])(instant|tức thì|nhanh)(?:$|[\s·•-])/i.test(low) ? 0
+      : /(?:^|[\s·•-])(medium|trung bình)(?:$|[\s·•-])/i.test(low) ? 1
+      : /(?:^|[\s·•-])(high|cao|tối đa|max)(?:$|[\s·•-])/i.test(low) ? 2
+      : null;
     return { clean, modelId, effortVal };
   }
 
   async _readModelButtonLabel(webContents) {
     return webContents
-      .executeJavaScript(`(document.querySelector('button[aria-label="Select ChatGPT model"]')?.innerText || '').replace(/\\s+/g, ' ').trim()`, true)
+      .executeJavaScript(`((${FIND_MODEL_BUTTON_EXPR})?.innerText || '').replace(/\\s+/g, ' ').trim()`, true)
       .catch(() => "");
   }
 
@@ -956,7 +1048,7 @@ class ChatGPTWorkerManager {
     const rect = await webContents
       .executeJavaScript(
         `(() => {
-          const btn = document.querySelector('button[aria-label="Select ChatGPT model"]');
+          const btn = ${FIND_MODEL_BUTTON_EXPR};
           if (!btn) return null;
           btn.scrollIntoView({ block: 'center' });
           const r = btn.getBoundingClientRect();
@@ -974,10 +1066,10 @@ class ChatGPTWorkerManager {
     webContents.sendInputEvent({ type: "mouseUp", x: rect.x, y: rect.y, button: "left", clickCount: 1 });
     await delay(250);
     const opened = await webContents
-      .executeJavaScript(`Boolean(document.querySelector('[data-reasoning-slider="true"] [role="slider"], [data-model-picker-power-slider] [role="slider"], [role="menuitem"][aria-label="Select model"], [data-model-picker-view-toggle="true"]'))`, true)
+      .executeJavaScript(`Boolean(document.querySelector('[data-reasoning-slider="true"] [role="slider"], [data-model-picker-power-slider] [role="slider"], [data-model-picker-view-toggle="true"], [role="menuitem"][aria-label="Select model"], [role="menuitem"][aria-label*="mô hình" i]'))`, true)
       .catch(() => false);
     if (!opened) {
-      await webContents.executeJavaScript(`document.querySelector('button[aria-label="Select ChatGPT model"]')?.click()`, true).catch(() => {});
+      await webContents.executeJavaScript(`(${FIND_MODEL_BUTTON_EXPR})?.click()`, true).catch(() => {});
       await delay(250);
     }
     return true;
@@ -997,7 +1089,7 @@ class ChatGPTWorkerManager {
 
     await this.waitForCondition(
       webContents,
-      `Boolean(document.querySelector('button[aria-label="Select ChatGPT model"]'))`,
+      `Boolean(${FIND_MODEL_BUTTON_EXPR})`,
       15000,
       200,
       "model_switcher:button"
@@ -1026,7 +1118,7 @@ class ChatGPTWorkerManager {
       await this.waitForCondition(
         webContents,
         `(() => {
-          const toggle = document.querySelector('[role="menuitem"][aria-label="Select model"], [data-model-picker-view-toggle="true"]');
+          const toggle = document.querySelector('[data-model-picker-view-toggle="true"], [role="menuitem"][aria-label="Select model"], [role="menuitem"][aria-label*="mô hình" i], [role="menuitem"][aria-label*="model" i]');
           if (!toggle) return false;
           toggle.click();
           return true;
@@ -1201,7 +1293,7 @@ class ChatGPTWorkerManager {
     const btnRect = await this.waitForCondition(
       webContents,
       `(() => {
-        const btn = document.querySelector('button[aria-label="Add files and more"], button[aria-label*="Add files" i]');
+        const btn = ${FIND_PLUS_BUTTON_EXPR};
         if (!btn) return null;
         const r = btn.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) return null;
@@ -1779,7 +1871,8 @@ class ChatGPTWorkerManager {
       await this.waitForCondition(
         wc,
         `(() => {
-          const btn = document.querySelector('button[aria-label="Project actions"], button[aria-label*="Project actions" i]');
+          const btn = document.querySelector('button[aria-label="Project actions"], button[aria-label*="Project actions" i], button[aria-label*="Thao tác dự án" i], button[aria-label*="Tùy chọn dự án" i], button[aria-label*="Tác vụ dự án" i]')
+            || Array.from(document.querySelectorAll('main header button[aria-haspopup="menu"], main button[aria-haspopup="menu"]')).find(b => b.getBoundingClientRect().width > 0 && !/mô hình|model|chatgpt/i.test(b.getAttribute('aria-label') || b.innerText || ''));
           if (!btn) return false;
           btn.click();
           return true;
@@ -1986,13 +2079,13 @@ class ChatGPTWorkerManager {
       const clickedNew = await wc
         .executeJavaScript(
           `(() => {
-            const direct = document.querySelector('button[aria-label="New chat"], a[aria-label="New chat"], button[aria-label="Cuộc trò chuyện mới"]');
+            const direct = document.querySelector('a[data-testid="create-new-chat-button"], button[data-testid="create-new-chat-button"], button[aria-label="New chat"], a[aria-label="New chat"], button[aria-label="Cuộc trò chuyện mới"], a[aria-label="Cuộc trò chuyện mới"], button[aria-label="Đoạn chat mới"], a[aria-label="Đoạn chat mới"]');
             if (direct && direct.getBoundingClientRect().width > 0) {
               direct.click();
               return true;
             }
             const btn = Array.from(document.querySelectorAll('nav a, nav button, header a, header button, main button, [aria-label="App navigation"] a, [aria-label="App navigation"] button'))
-              .find(el => el.getBoundingClientRect().width > 0 && /^(new chat|cuộc trò chuyện mới)$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()));
+              .find(el => el.getBoundingClientRect().width > 0 && /^(new chat|cuộc trò chuyện mới|đoạn chat mới)$/i.test((el.innerText || el.getAttribute('aria-label') || '').trim()));
             if (!btn) return false;
             btn.click();
             return true;
@@ -2106,13 +2199,13 @@ class ChatGPTWorkerManager {
       wc,
       `(() => {
         const candidates = [
-          document.querySelector('button[aria-label="Send"][type="submit"]'),
           document.querySelector('button[data-testid="send-button"]'),
+          document.querySelector('button[aria-label="Send"][type="submit"]'),
           document.querySelector('button[aria-label*="Send" i][type="submit"]'),
           document.querySelector('button[aria-label*="Gửi" i][type="submit"]'),
           ...Array.from(document.querySelectorAll('form button[type="submit"]')).filter(b => {
             const aria = (b.getAttribute('aria-label') || '').toLowerCase();
-            return !aria.includes('add') && !aria.includes('attach') && !aria.includes('dictate') && !aria.includes('voice');
+            return !/add|attach|dictat|voice|thêm|đính kèm|đọc chính tả|giọng nói|model|mô hình/.test(aria);
           }),
         ].filter(Boolean);
         for (const btn of candidates) {
@@ -2146,7 +2239,7 @@ class ChatGPTWorkerManager {
 
     const turnStarted = await this.waitForCondition(
       wc,
-      `document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"], [data-content-search-unit-key$=":assistant"]').length > ${prevAssistantCount} || /\\/c\\/[a-zA-Z0-9_-]+/.test(location.pathname) || Boolean(document.querySelector('button[aria-label*="Stop" i], button[data-testid="stop-button"]'))`,
+      `document.querySelectorAll('[data-chatgpt-search-unit-key$=":assistant"], [data-content-search-unit-key$=":assistant"]').length > ${prevAssistantCount} || /\\/c\\/[a-zA-Z0-9_-]+/.test(location.pathname) || Boolean(document.querySelector('button[aria-label*="Stop" i], button[aria-label*="Dừng" i], button[data-testid="stop-button"]'))`,
       8000,
       150,
       "submit:turn_started"
@@ -2244,8 +2337,8 @@ class ChatGPTWorkerManager {
                 .replace(/^(?:Research completed in[^\\n]*\\n)?(?:(?:\\d\\s*\\n){5,}\\s*(?:citations?|searches?|sources?)(?:\\s*·\\s*)?\\n*)+/i, '')
                 .trim();
               const btns = Array.from(document.querySelectorAll('button'));
-              const hasExport = btns.some(b => /export|expand|copy table/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
-              const hasStop = btns.some(b => !b.disabled && /^(stop|cancel|dừng)/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
+              const hasExport = btns.some(b => /export|expand|copy table|xuất|mở rộng|sao chép/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
+              const hasStop = btns.some(b => !b.disabled && /^(stop|cancel|dừng|hủy)/i.test((b.getAttribute('aria-label') || b.innerText || '').trim()));
               return { hasExport, hasStop, textLen: cleaned.length, text: cleaned };
             })()`,
             true
@@ -2293,8 +2386,8 @@ class ChatGPTWorkerManager {
             document.querySelector('div[data-testid="generated-image-gallery"] img[src], button[data-testid="generated-image-preview"] img[src]')
           );
           const hasActionBtns = Boolean(
-            (lastTurn && lastTurn.querySelector('div.turn-action-controls button[aria-label="Copy"], div.turn-action-controls button[aria-label="Copy image"], button[aria-label="Copy"]')) ||
-            document.querySelector('button[aria-label="Copy image"]')
+            (lastTurn && lastTurn.querySelector('div.turn-action-controls button, button[data-testid="copy-turn-action-button"], button[aria-label="Copy"], button[aria-label="Sao chép"], button[aria-label="Copy image"], button[aria-label="Sao chép hình ảnh"]')) ||
+            document.querySelector('button[aria-label="Copy image"], button[aria-label="Sao chép hình ảnh"]')
           );
           const bodyEl = lastTurn ? (lastTurn.querySelector('[data-markdown-text-style="assistant-message"], [data-response-body]') || lastTurn) : null;
           const len = bodyEl ? (bodyEl.innerText || '').trim().length : 0;

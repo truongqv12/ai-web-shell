@@ -11,10 +11,15 @@ Single-binary (~357 MB), lazy-load Electron shell (`AIWebShell.exe`, port `19450
 ## CLI Binary Path
 
 ```powershell
-$AI = if ($env:AI_CLI -and (Test-Path $env:AI_CLI)) { $env:AI_CLI } `
-  elseif (Get-Command ai-cli.cmd -ErrorAction SilentlyContinue) { (Get-Command ai-cli.cmd).Source } `
-  elseif (Test-Path "$env:LOCALAPPDATA\AIWebShell\ai-cli.cmd") { "$env:LOCALAPPDATA\AIWebShell\ai-cli.cmd" } `
-  else { "d:\tools\ai_rev\ai_web_shell\dist\AIWebShell-Portable\ai-cli.cmd" }
+$AI = @(
+  $env:AI_CLI,
+  [Environment]::GetEnvironmentVariable("AI_CLI", "User"),
+  (Get-Command ai-cli.cmd -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source),
+  "$env:LOCALAPPDATA\AIWebShell\ai-cli.cmd",
+  "C:\tools\AIWebShell-Portable\ai-cli.cmd",
+  "D:\tools\AIWebShell-Portable\ai-cli.cmd",
+  "d:\tools\ai_rev\ai_web_shell\dist\AIWebShell-Portable\ai-cli.cmd"
+) | Where-Object { $_ -and (Test-Path $_) } | Select-Object -First 1
 ```
 
 All commands output structured JSON to `stdout` and require **zero Python / zero external Node.js**.

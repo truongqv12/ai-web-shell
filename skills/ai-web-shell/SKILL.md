@@ -69,19 +69,26 @@ Whenever the user asks to use **"model xịn" / "model cao nhất" / "tư duy ca
   4. **ALWAYS pass `--out-md <file.md>`** on `run`, `collect`, `read`, or `fetch` so `ai-cli` writes the complete UTF-8 Markdown directly to disk (automatically merging all consecutive multi-chunk GPT-6 assistant replies). **NEVER write ad-hoc PowerShell/Python JSON-parsing one-liners** to extract text from `ai-cli` output.
   5. **Avoid concurrent `ai-cli` tool calls against an agent-spawned daemon**: When an agent spawns `AIWebShell.exe` inside a `run_command` call, Windows Job Object kills child processes when THAT `run_command` exits — which can drop a parallel `run_command` with `ECONNRESET`. Run `submit`/`fetch` sequentially (or inside a single shell script) unless `ai-cli warm all` is already running in an external terminal!
 
-## Code Review / Multi-File Single-Bundle Packing (`--pack`)
+## Mandatory Rich Context & Auto-Attach Policy (Code + UI Screenshots + Long Briefs)
 
-When asking Gemini (`carbon`) or ChatGPT (`gpt-6.2` + `high`) to review code across multiple files or folders, **always prefer `--pack` (or `--file <repomix.md|xml>`) over uploading raw `.zip` or many separate files**:
-- **HARD RULE — NEVER INLINE CODE INTO `--prompt-file`**: **NEVER** paste or append `# Codebase Context Pack`, Repomix `.md`/`.xml`, or multi-file source code into the prompt text (`--prompt-file`). Keep `--prompt-file` short and clean (questions/context only), and ALWAYS send the packed codebase strictly as an attached file via `--pack <path>` or `--file <bundle.md>`. If an attachment call fails, fix/retry `--file` — do NOT silently dump 50 KB of source code into the chat prompt!
-- Packs 1 or many files/folders into **ONE single `.md` (or `--pack-style xml`) Repomix-style bundle** with directory tree, language fences, `.gitignore` + `node_modules`/lockfile/binary filtering, and automatic secret redaction (`.env`, keys, cookies blocked; API tokens redacted).
+**HARD RULE — NEVER SEND PROSE-ONLY PROMPTS WHEN REAL ARTIFACTS EXIST!**
+Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) for code review, architecture, debugging, or UI/UX redesign:
+1. **ALWAYS attach relevant source code via `--pack <path> --compress`**:
+   - Never summarize code/routes/schemas only in prose when the real files exist in the workspace! Pass `--pack .\src\relevant-dir --compress` (repeatable) so the external AI sees the exact code, types, and structure in **ONE single Repomix-style `.md` bundle** (with `.gitignore`, binary/lockfile filtering, and automatic secret redaction).
+   - **NEVER paste or inline `# Codebase Context Pack`, Repomix `.md`/`.xml`, or multi-file source code into `--prompt-file`!** Always attach via `--pack` or `--file`.
+2. **ALWAYS attach UI screenshots (`--file screen1.png --file screen2.png`) for UI/UX, layout, or visual tasks**:
+   - Whenever the user asks for UX/UI critique, redesign, layout comparison, or visual debugging, **do NOT just describe the UI in words!**
+   - Attach existing screenshots or capture real screenshots of the running app first (e.g., via built-in browser subagent / Playwright / app screenshots), and pass them with `--file` **alongside** `--pack` of the relevant UI/routing code! Both Gemini (up to 10 files) and ChatGPT natively inspect images + code together.
+3. **Long Prompts Auto-Attach as `prompt_brief.md` (Zero Editor Glitches)**:
+   - In `chat`, `search`, and `deep_research` modes, **`ai-cli` automatically saves any long prompt (`> 1,500 chars` or `>= 10 lines`) to `prompt_brief_<ts>.md` and attaches it as a file**, sending a crisp 1-line trigger prompt in the chat box. This eliminates multiline Quill/ProseMirror stalls on Gemini/ChatGPT and keeps conversations clean. (Pass `--inline-prompt` only if inline text is explicitly required.)
 - Use `--compress` (strips comments + extra blank lines, ~20–40% smaller, 100% logic preserved) or `--outline` (imports/signatures only for huge repos), plus `--include "*.ts,*.js"` / `--ignore "*.test.js"`. Set `--packer repomix` only if external `repomix` CLI is specifically needed.
 
 ```powershell
-# Ask ChatGPT GPT-6 High to review a folder packed into 1 compressed .md file
-& $AI chatgpt run --pack .\src --compress --prompt-file review.txt
+# UX/UI Review or Redesign: ALWAYS attach UI screenshots + packed UI/route code + brief!
+& $AI chatgpt run --pack .\src\pages --pack .\src\navigation.ts --compress --file .\screens\dashboard.png --file .\screens\studio.png --prompt-file ux_brief.txt --out-md chatgpt_ux.md
 
-# Ask Gemini 4 Carbon High to review 2 specific files packed into 1 file
-& $AI gemini run --model carbon --effort high --pack .\src\a.js --pack .\src\b.js --compress --prompt-file review.txt
+# Code Review on Gemini 4 Carbon High (long ux_brief.txt auto-attaches as prompt_brief.md!)
+& $AI gemini run --model carbon --effort high --pack .\src\a.js --pack .\src\b.js --compress --prompt-file review.txt --out-md gemini_review.md
 
 # Pack a whole module and upload as 1 source file into a ChatGPT Project
 & $AI chatgpt project-add-files --project "ai_work" --pack .\src --compress

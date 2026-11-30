@@ -123,6 +123,7 @@ function parseArgs(argv) {
     else if (a === "--packer") opts.packer = argv[++i];
     else if (a === "--prompt" || a === "-p") opts.prompt = argv[++i];
     else if (a === "--prompt-file") opts.promptFile = argv[++i];
+    else if (a === "--inline-prompt") opts.inlinePrompt = true;
     else if (a === "--set") opts.setText = argv[++i];
     else if (a === "--set-file") opts.setFile = argv[++i];
     else if (a === "--chat-url" || a === "-u") opts.chatUrl = argv[++i];
@@ -185,6 +186,40 @@ function resolvePrompt(positional, opts) {
   return positional.join(" ").trim();
 }
 
+function maybeAutoAttachLongPrompt(prompt, files, { mode = "chat", inlinePrompt = false } = {}) {
+  const isTextMode = mode === "chat" || mode === "search" || mode === "deep_research";
+  if (!prompt || !isTextMode || inlinePrompt) {
+    return { prompt, files, autoAttachMeta: null };
+  }
+  const normalized = String(prompt).replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
+  const lineCount = normalized ? normalized.split("\n").length : 0;
+  const charThreshold = Math.max(400, Number(process.env.AI_AUTO_ATTACH_CHARS || 1500));
+  const lineThreshold = Math.max(4, Number(process.env.AI_AUTO_ATTACH_LINES || 10));
+  if (normalized.length <= charThreshold && lineCount < lineThreshold) {
+    return { prompt: normalized, files, autoAttachMeta: null };
+  }
+
+  fs.mkdirSync(DEFAULT_PACK_DIR, { recursive: true });
+  const briefName = `prompt_brief_${Date.now()}.md`;
+  const briefPath = path.join(DEFAULT_PACK_DIR, briefName);
+  fs.writeFileSync(briefPath, normalized + "\n", "utf-8");
+
+  const hasExtraAttachments = Array.isArray(files) && files.length > 0;
+  const triggerPrompt = hasExtraAttachments
+    ? `Hãy đọc kỹ toàn bộ đề bài và yêu cầu chi tiết trong tệp đính kèm (${briefName}) cùng các tệp mã nguồn, tài liệu và ảnh chụp giao diện đính kèm, rồi trả lời đầy đủ, chuyên sâu, có cấu trúc rõ ràng.`
+    : `Hãy đọc kỹ toàn bộ đề bài và yêu cầu chi tiết trong tệp đính kèm (${briefName}) và trả lời đầy đủ, chuyên sâu, có cấu trúc rõ ràng.`;
+
+  return {
+    prompt: triggerPrompt,
+    files: [briefPath, ...(files || [])],
+    autoAttachMeta: {
+      file_path: briefPath,
+      original_chars: normalized.length,
+      original_lines: lineCount,
+    },
+  };
+}
+
 function printHelp() {
   console.log(`AI Web Shell Unified CLI (Gemini Ultra + ChatGPT Projects — 1 Binary, Lazy-Load, Zero MCP Overhead)
 
@@ -234,7 +269,8 @@ Common Options for run / submit:
   --include <globs>         Comma-separated include globs for packing (e.g. "*.ts,*.js")
   --ignore <globs>          Comma-separated ignore globs for packing (e.g. "*.test.js")
   --packer <builtin|repomix> Built-in instant packer (default) or external repomix CLI
-  --prompt-file <path>      Read UTF-8 prompt from file (best for multiline Vietnamese prompts)
+  --prompt-file <path>      Read UTF-8 prompt from file (long prompts >1500 chars or >=10 lines auto-attach as prompt_brief.md)
+  --inline-prompt           Force long prompts inline into the chat box instead of auto-attaching as .md file
   --chat-url, -u <url>      Continue same conversation session
   --continue, -c            Continue active conversation without resetting
   --out, -o <dir>           Output directory (or output file for 'pack')
@@ -375,11 +411,15 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       return packMeta ? { ...res, pack_meta: packMeta } : res;
     }
     case "submit": {
-      const prompt = resolvePrompt(positional, opts);
-      if (!prompt && !opts.dryRun) throw new Error("Prompt is required");
+      const rawPrompt = resolvePrompt(positional, opts);
+      if (!rawPrompt && !opts.dryRun) throw new Error("Prompt is required");
       const mode = opts.mode || "chat";
       const defs = resolveDefaultModelAndEffort(provider, mode);
-      const { files, packMeta } = prepareFilesWithPack(opts);
+      const { files: packedFiles, packMeta } = prepareFilesWithPack(opts);
+      const { prompt, files, autoAttachMeta } = maybeAutoAttachLongPrompt(rawPrompt, packedFiles, {
+        mode,
+        inlinePrompt: Boolean(opts.inlinePrompt),
+      });
       await ensureShellRunning(true);
       const res = await httpJson(
         "POST",
@@ -397,7 +437,9 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         },
         120000
       );
-      return packMeta ? { ...res, pack_meta: packMeta } : res;
+      let enriched = packMeta ? { ...res, pack_meta: packMeta } : res;
+      if (autoAttachMeta) enriched = { ...enriched, prompt_auto_attached: autoAttachMeta };
+      return enriched;
     }
     case "collect": {
       const tSec = Number(opts.timeoutSec || (opts.mode === "deep_research" ? 600 : opts.mode === "video" ? 360 : 180));
@@ -417,11 +459,15 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       return maybeWriteOutMd(res, opts.outMd);
     }
     case "run": {
-      const prompt = resolvePrompt(positional, opts);
-      if (!prompt && !opts.dryRun) throw new Error("Prompt is required");
+      const rawPrompt = resolvePrompt(positional, opts);
+      if (!rawPrompt && !opts.dryRun) throw new Error("Prompt is required");
       const mode = opts.mode || "chat";
       const defs = resolveDefaultModelAndEffort(provider, mode);
-      const { files, packMeta } = prepareFilesWithPack(opts);
+      const { files: packedFiles, packMeta } = prepareFilesWithPack(opts);
+      const { prompt, files, autoAttachMeta } = maybeAutoAttachLongPrompt(rawPrompt, packedFiles, {
+        mode,
+        inlinePrompt: Boolean(opts.inlinePrompt),
+      });
       const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : 180));
       await ensureShellRunning(true);
       const res = await httpJson(
@@ -442,8 +488,9 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         },
         (tSec + 180) * 1000
       );
-      const withPack = packMeta ? { ...res, pack_meta: packMeta } : res;
-      return maybeWriteOutMd(withPack, opts.outMd);
+      let enriched = packMeta ? { ...res, pack_meta: packMeta } : res;
+      if (autoAttachMeta) enriched = { ...enriched, prompt_auto_attached: autoAttachMeta };
+      return maybeWriteOutMd(enriched, opts.outMd);
     }
     default:
       throw new Error(`Unknown ${provider} command '${cmd}'. Run 'ai-cli --help'.`);

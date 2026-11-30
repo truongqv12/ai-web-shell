@@ -424,6 +424,38 @@ class WorkerManager {
     this.turnsSinceRecycle = 0;
 
     this.installDownloadHook(wc.session);
+    this._lastNetEvents = [];
+    this._lastConsoleErrors = [];
+    if (!wc.session.__aiShellNetHookInstalled) {
+      wc.session.__aiShellNetHookInstalled = true;
+      const sgFilter = { urls: ["https://*.google.com/*", "https://*.googleapis.com/*"] };
+      wc.session.webRequest.onBeforeRequest(sgFilter, (details, cb) => {
+        if (details.method === "POST") {
+          const shortUrl = String(details.url || "").replace(/^https:\/\/gemini\.google\.com\/_\/BardChatUi\/data\//, "").slice(0, 95);
+          this._lastNetEvents.push({ ts: Date.now(), ev: "POST", url: shortUrl });
+          if (this._lastNetEvents.length > 20) this._lastNetEvents.shift();
+        }
+        cb({});
+      });
+      wc.session.webRequest.onHeadersReceived(sgFilter, (details, cb) => {
+        if (details.method === "POST" && !String(details.url || "").includes("batchexecute") && !String(details.url || "").includes("log?")) {
+          const shortUrl = String(details.url || "").replace(/^https:\/\/gemini\.google\.com\/_\/BardChatUi\/data\//, "").slice(0, 75);
+          this._lastNetEvents.push({ ts: Date.now(), ev: "HDR", status: details.statusCode, url: shortUrl });
+          if (this._lastNetEvents.length > 20) this._lastNetEvents.shift();
+        }
+        cb({});
+      });
+      wc.session.webRequest.onErrorOccurred(sgFilter, (details) => {
+        this._lastNetEvents.push({ ts: Date.now(), ev: "ERR", err: details.error, url: String(details.url || "").slice(0, 80) });
+        if (this._lastNetEvents.length > 20) this._lastNetEvents.shift();
+      });
+    }
+    wc.on("console-message", (_ev, level, message) => {
+      if (level >= 2) {
+        this._lastConsoleErrors.push(String(message || "").slice(0, 200));
+        if (this._lastConsoleErrors.length > 10) this._lastConsoleErrors.shift();
+      }
+    });
 
     wc.setWindowOpenHandler(({ url }) => {
       if (isTrustedAuthUrl(url)) {
@@ -687,6 +719,10 @@ class WorkerManager {
       }
       // Pre-hydrate model switcher during warm-up so first real call has 0ms hydration wait
       const finder = await this._findModelSwitcherExpr();
+      const hasSw = await win.webContents.executeJavaScript(`Boolean(${finder})`, true).catch(() => false);
+      if (!hasSw) {
+        await win.webContents.executeJavaScript(`document.querySelector('.ql-editor')?.click(); document.querySelector('.ql-editor')?.focus();`, true).catch(() => {});
+      }
       await this.waitForCondition(win.webContents, `Boolean(${finder})`, 8000, 200, "warmUp:model_switcher").catch(() => false);
       const after = await this.getStatus();
       return {
@@ -705,10 +741,22 @@ class WorkerManager {
     const wc = win.webContents;
     const url = wc.getURL() || "";
 
-    // Fast path: already on blank /app with editor ready (0ms reload!)
+    // Fast path: already on clean blank /app with editor ready and NO stuck turn (0ms reload!)
     if (url.replace(/\/$/, "") === this.appUrl) {
-      const hasEditor = await wc.executeJavaScript(`Boolean(document.querySelector('.ql-editor'))`, true).catch(() => false);
-      if (hasEditor) {
+      const isCleanBlank = await wc
+        .executeJavaScript(
+          `(() => {
+            const hasEditor = Boolean(document.querySelector('.ql-editor'));
+            const hasTurns = document.querySelectorAll('user-query, model-response').length > 0;
+            const hasUploads = document.querySelectorAll('uploader-file-preview, gem-media-attachment').length > 0;
+            const hasStop = Array.from(document.querySelectorAll('button[aria-label="Ngừng tạo câu trả lời"], button[aria-label="Ngừng trả lời"], button[aria-label="Stop response"]'))
+              .some(b => b.getBoundingClientRect().width > 0);
+            return hasEditor && !hasTurns && !hasUploads && !hasStop;
+          })()`,
+          true
+        )
+        .catch(() => false);
+      if (isCleanBlank) {
         // Deselect any leftover tool chip and clear any leftover draft text cleanly
         await wc.executeJavaScript(
           `(() => {
@@ -964,7 +1012,7 @@ class WorkerManager {
         'button[aria-label*="chọn chế độ" i], button[aria-label*="mode picker" i], button[aria-label*="select mode" i], button[aria-label*="model" i]'
       );
       if (direct) return direct;
-      const rx = /^(tự động|auto|nhanh|fast|pro|thinking|tư duy|(?:[\\d.]+\\s+)?(?:carbon|neon|hydrogen|argon|flash|flash-lite))$/i;
+      const rx = /^(tự động|auto|nhanh|fast|pro|thinking|tư duy|(?:[\\d.]+\\s+)?(?:carbon|neon|hydrogen|argon|flash|flash-lite))(?:\\s+(?:thấp|trung bình|cao|tối đa|low|medium|high|max))?$/i;
       for (const btn of document.querySelectorAll('button, [role="button"]')) {
         const r = btn.getBoundingClientRect();
         if (r.width <= 0 || r.height <= 0) continue;
@@ -1009,17 +1057,30 @@ class WorkerManager {
       }
     };
     const alreadyVisibleBtn = await webContents.executeJavaScript(`Boolean(${finder})`, true).catch(() => false);
-    if (!alreadyVisibleBtn) await revealSwitcher();
-    try {
-      await this.waitForCondition(webContents, `Boolean(${finder})`, 25000, 200, "selectModel:button");
-    } catch (err) {
-      const diag = await webContents
-        .executeJavaScript(
-          `Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => b.getBoundingClientRect().width > 0).map(b => ({tid: b.getAttribute('data-test-id'), aria: b.getAttribute('aria-label'), txt: (b.innerText || '').trim().slice(0, 40)})).slice(0, 35)`,
-          true
-        )
-        .catch(() => []);
-      throw new Error(`${err.message} | buttons=${JSON.stringify(diag)}`);
+    if (!alreadyVisibleBtn) {
+      // Wait passively first so Angular finishes hydrating cleanly without premature coordinate clicks
+      let foundBtn = await this.waitForCondition(webContents, `Boolean(${finder})`, 8000, 200, "selectModel:button_passive").catch(() => false);
+      if (!foundBtn) {
+        const revealDeadline = Date.now() + 18000;
+        while (Date.now() < revealDeadline) {
+          this.assertNotBlocked(webContents);
+          await revealSwitcher();
+          const ok = await this.waitForCondition(webContents, `Boolean(${finder})`, 3000, 200, "selectModel:button_poll").catch(() => false);
+          if (ok) {
+            foundBtn = true;
+            break;
+          }
+        }
+      }
+      if (!foundBtn) {
+        const diag = await webContents
+          .executeJavaScript(
+            `Array.from(document.querySelectorAll('button, [role="button"]')).filter(b => b.getBoundingClientRect().width > 0).map(b => ({tid: b.getAttribute('data-test-id'), aria: b.getAttribute('aria-label'), txt: (b.innerText || '').trim().slice(0, 40)})).slice(0, 35)`,
+            true
+          )
+          .catch(() => []);
+        throw new Error(`Timed out after 25000ms waiting for [selectModel:button] | buttons=${JSON.stringify(diag)}`);
+      }
     }
 
     // Smart-Skip: if button ALREADY shows the requested model, return immediately (0ms!)
@@ -1075,7 +1136,7 @@ class WorkerManager {
 
   async selectEffort(webContents, effort) {
     const key = String(effort || "").trim().toLowerCase();
-    if (!key) return null;
+    if (!key || key === "none" || key === "skip" || key === "default") return null;
     const labels = EFFORT_LABELS[key];
     if (!labels) {
       throw new Error(`Unknown thinking effort '${effort}'. Valid: ${Object.keys(EFFORT_LABELS).join(", ")}`);
@@ -1551,7 +1612,7 @@ class WorkerManager {
     return this._prepareFreshChat(win);
   }
 
-  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", chat_url = "", continue_chat = false, dry_run = false }) {
+  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", chat_url = "", continue_chat = false, dry_run = false, _retryAttempt = 0 }) {
     await this._enforceCooldown();
     const t0 = Date.now();
 
@@ -1587,7 +1648,9 @@ class WorkerManager {
     let selectedModel = null;
     if (model) selectedModel = await this.selectModel(wc, model);
     let selectedEffort = null;
-    if (effort) selectedEffort = await this.selectEffort(wc, effort);
+    const modelNorm = String(model || "").trim().toLowerCase();
+    const isAutoLikeModel = modelNorm === "auto" || modelNorm === "flash-lite" || modelNorm === "3.5-flash-lite";
+    if (effort && !isAutoLikeModel) selectedEffort = await this.selectEffort(wc, effort);
     const tModel = Date.now();
 
     // Select tool mode BEFORE attaching files so mode-specific upload slots/rules apply cleanly
@@ -1633,28 +1696,58 @@ class WorkerManager {
       .catch(() => 0);
 
     await wc.focus();
-    await wc.executeJavaScript(`document.querySelector('.ql-editor')?.click(); document.querySelector('.ql-editor')?.focus();`, true);
-    await wc.insertText(String(prompt));
-    await delay(150);
-
-    const hasText = await wc.executeJavaScript(
-      `Boolean((document.querySelector('.ql-editor')?.innerText || '').trim().length > 0)`,
-      true
-    );
-    if (!hasText) {
-      await wc.executeJavaScript(
+    const normalizedPrompt = String(prompt).replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    // IMPORTANT: Never call wc.insertText() with newlines on Gemini's Quill (.ql-editor) — Electron's raw
+    // insertText with '\n' corrupts Quill/Angular submit state on 2026 Gemini Web builds (hanging forever at /app).
+    // Use Quill-native ClipboardEvent('paste') + structured <p> block fallback without touching the OS clipboard!
+    const insertedViaQuill = await wc
+      .executeJavaScript(
         `(() => {
+          const text = ${JSON.stringify(normalizedPrompt)};
           const ed = document.querySelector('.ql-editor');
           if (!ed) return false;
+          ed.scrollIntoView({ block: 'center' });
+          ed.click();
           ed.focus();
-          document.execCommand('selectAll', false, null);
-          document.execCommand('insertText', false, ${JSON.stringify(String(prompt))});
-          return true;
+          // Clear any leftover content first
+          if ((ed.innerText || '').trim().length > 0) {
+            document.execCommand('selectAll', false, null);
+            document.execCommand('delete', false, null);
+          }
+          // Primary path: synthetic ClipboardEvent('paste') — handled natively by Quill's Clipboard module
+          try {
+            const dt = new DataTransfer();
+            dt.setData('text/plain', text);
+            const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
+            ed.dispatchEvent(ev);
+          } catch {}
+          // Fallback: construct exact Quill <p> lines without innerHTML (Trusted Types safe!) & dispatch InputEvent
+          const curLen = (ed.innerText || '').trim().length;
+          if (curLen < Math.min(16, text.trim().length)) {
+            ed.replaceChildren();
+            for (const line of text.split('\\n')) {
+              const p = document.createElement('p');
+              if (line === '') p.appendChild(document.createElement('br'));
+              else p.textContent = line;
+              ed.appendChild(p);
+            }
+            ed.dispatchEvent(new InputEvent('input', { bubbles: true, inputType: 'insertFromPaste', data: text }));
+          }
+          return (ed.innerText || '').trim().length > 0;
         })()`,
         true
-      );
+      )
+      .catch(() => false);
+    await delay(200);
+
+    if (!insertedViaQuill) {
+      const singleLineFallback = normalizedPrompt.replace(/\n+/g, " ");
+      await wc.insertText(singleLineFallback);
       await delay(150);
     }
+
+    // Track whether backend generation RPC actually fired after Send (Gemini 2026 uses processSession or StreamGenerate)
+    const submitStartedAt = Date.now();
 
     await this.waitForCondition(
       wc,
@@ -1761,9 +1854,37 @@ class WorkerManager {
         .catch(() => ({ alerts: [] }));
     }
 
-    // Wait up to 12s for Gemini URL to settle from /app to /app/<conversation_id> so async fetch always opens the right chat!
+    // Wait up to 15s for Gemini URL to settle from /app to /app/<conversation_id> (or new model-response to mount)
     if (!/\/app\/[a-zA-Z0-9_-]{8,}/.test(wc.getURL() || "")) {
-      await this.waitForCondition(wc, `/\\/app\\/[a-zA-Z0-9_-]{8,}/.test(location.pathname)`, 12000, 250, "submit:chat_url").catch(() => false);
+      await this.waitForCondition(
+        wc,
+        `/\\/app\\/[a-zA-Z0-9_-]{8,}/.test(location.pathname) || document.querySelectorAll('model-response').length > ${prevResponseCount}`,
+        15000,
+        250,
+        "submit:chat_url"
+      ).catch(() => false);
+      // Give URL 4s extra if model-response mounted just before history.pushState updated /app/<id>
+      if (!/\/app\/[a-zA-Z0-9_-]{8,}/.test(wc.getURL() || "")) {
+        await this.waitForCondition(wc, `/\\/app\\/[a-zA-Z0-9_-]{8,}/.test(location.pathname)`, 4000, 200, "submit:chat_url_settle").catch(() => false);
+      }
+    }
+
+    // Auto-recover if Gemini frontend silently hung after Send (stayed at /app with 0 new model-response after 19s;
+    // healthy turns ALWAYS mint /app/<id> or mount a thinking model-response within ~4-12s!)
+    const curUrlAfterSend = wc.getURL() || "";
+    const curRespCount = await wc.executeJavaScript(`document.querySelectorAll('model-response').length`, true).catch(() => 0);
+    const isSilentFrontendStall =
+      !chat_url &&
+      !continue_chat &&
+      _retryAttempt < 2 &&
+      curUrlAfterSend.replace(/\/$/, "") === this.appUrl &&
+      curRespCount <= prevResponseCount;
+
+    if (isSilentFrontendStall) {
+      await win.loadURL(this.appUrl);
+      await this.waitForCondition(wc, `Boolean(document.querySelector('.ql-editor'))`, 25000, 150, "retry_stall:editor");
+      await delay(1500);
+      return this._submitInternal({ prompt, mode, files, model, effort, chat_url, continue_chat, dry_run, _retryAttempt: _retryAttempt + 1 });
     }
 
     const tSubmit = Date.now();
@@ -2119,8 +2240,34 @@ class WorkerManager {
       }
       await delay(isResearch ? 2000 : 1000);
     }
+    const diag = await webContents
+      .executeJavaScript(
+        `(() => {
+          const alerts = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-container, .mdc-snackbar__label, [role="alert"], mat-dialog-container, .error-message, .warning-banner, .error-container, [data-test-id*="error"]'))
+            .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+            .filter(Boolean);
+          const ed = (document.querySelector('.ql-editor')?.innerText || '').trim();
+          const resps = Array.from(document.querySelectorAll('model-response')).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
+          const userQueries = Array.from(document.querySelectorAll('user-query')).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
+          const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Ngừng" i], button[aria-label*="Stop" i]')).map(b => b.getAttribute('aria-label'));
+          const mainTail = (document.querySelector('main')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(-400);
+          return { url: location.href, editor_len: ed.length, editor_head: ed.slice(0, 80), user_queries: userQueries.length, model_responses: resps, stop_btns: stopBtns, alerts: [...new Set(alerts)], main_tail: mainTail };
+        })()`,
+        true
+      )
+      .catch(() => null);
+    let shotPath = null;
+    if (process.env.AI_DEBUG_SHOT === "1") {
+      try {
+        const img = await webContents.capturePage();
+        const debugDir = this.defaultOutDir || path.join(app.getPath("temp"), "ai-web-shell");
+        fs.mkdirSync(debugDir, { recursive: true });
+        shotPath = path.join(debugDir, "gemini_timeout_debug.png");
+        fs.writeFileSync(shotPath, img.toPNG());
+      } catch {}
+    }
     throw new Error(
-      `Generation timed out after ${Math.round(timeoutMs / 1000)}s (confirm_clicks=${confirmClicks}, saw_active=${sawActive}, last_len=${lastReportLen})`
+      `Generation timed out after ${Math.round(timeoutMs / 1000)}s (confirm_clicks=${confirmClicks}, saw_active=${sawActive}, last_len=${lastReportLen}${shotPath ? `, shot=${shotPath}` : ""}, diag=${JSON.stringify({ ...diag, net: (this._lastNetEvents || []).slice(-8), console_err: (this._lastConsoleErrors || []).slice(-5) })})`
     );
   }
 

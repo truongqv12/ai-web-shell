@@ -2585,6 +2585,85 @@ class WorkerManager {
     });
   }
 
+  synthesizeText({ text = "", lang = "vi-VN", format = "mp3", output_path = "" } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const rawText = String(text || "").trim();
+      if (!rawText) throw new Error("TTS text is required");
+      const fmt = String(format || "mp3").toLowerCase() === "ogg" ? "ogg" : "mp3";
+      const arg4 = fmt === "ogg" ? 2 : 0; // verified live: 0/1 = MP3, 2 = Ogg Opus
+      const locale = String(lang || "vi-VN").trim();
+      const hl = locale.split("-")[0].toLowerCase() || "vi";
+
+      const win = this.ensureMainWindow({ show: false });
+      const wc = win.webContents;
+      if (!(wc.getURL() || "").startsWith("https://gemini.google.com/")) {
+        await win.loadURL(this.appUrl);
+        await this.waitForCondition(wc, `Boolean(window.WIZ_global_data && window.WIZ_global_data['SNlM0e'])`, 20000, 200, "tts:wiz");
+      }
+
+      const res = await wc.executeJavaScript(
+        `(async () => {
+          const wiz = window.WIZ_global_data || {};
+          const at = wiz['SNlM0e'] || '';
+          const bl = wiz['cfb2h'] || '';
+          const fsid = wiz['FdrFJe'] || '';
+          if (!at) return { ok: false, error: 'AUTH_REQUIRED: Missing SNlM0e token on Gemini Web' };
+
+          const inner = JSON.stringify([null, ${JSON.stringify(rawText)}, ${JSON.stringify(locale)}, null, ${arg4}]);
+          const fReq = JSON.stringify([[["XqA3Ic", inner, null, "generic"]]]);
+          const qs = new URLSearchParams({ rpcids: "XqA3Ic", "source-path": "/app", bl, "f.sid": fsid, hl: ${JSON.stringify(hl)}, rt: "c" });
+          const body = new URLSearchParams({ "f.req": fReq, at }).toString();
+          const r = await fetch("/_/BardChatUi/data/batchexecute?" + qs.toString(), {
+            method: "POST",
+            headers: { "content-type": "application/x-www-form-urlencoded;charset=UTF-8" },
+            body,
+            credentials: "include",
+          });
+          if (!r.ok) return { ok: false, error: 'HTTP ' + r.status };
+          const raw = await r.text();
+          for (const ln of raw.split(/\\r?\\n/)) {
+            if (!ln.includes("XqA3Ic")) continue;
+            try {
+              const arr = JSON.parse(ln);
+              const payloadStr = arr?.[0]?.[2];
+              if (typeof payloadStr === "string") {
+                const parsed = JSON.parse(payloadStr);
+                if (Array.isArray(parsed) && typeof parsed[0] === "string" && parsed[0].length > 100) {
+                  return { ok: true, b64: parsed[0] };
+                }
+              }
+            } catch {}
+          }
+          return { ok: false, error: 'No audio payload returned by XqA3Ic' };
+        })()`,
+        true
+      );
+
+      if (!res || !res.ok || !res.b64) {
+        throw new Error(`Gemini direct TTS failed: ${res?.error || "unknown"}`);
+      }
+
+      const buf = Buffer.from(res.b64, "base64");
+      const outDir = this.defaultOutDir || path.join(app.getPath("temp"), "ai-web-shell", "tts");
+      const finalPath = output_path ? path.resolve(output_path) : path.join(outDir, `gemini_tts_${Date.now()}.${fmt}`);
+      fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+      fs.writeFileSync(finalPath, buf);
+
+      return {
+        ok: true,
+        provider: "gemini",
+        rpc: "XqA3Ic",
+        cost_usd: 0,
+        lang: locale,
+        format: fmt,
+        file_path: finalPath,
+        bytes: buf.length,
+        elapsed_ms: Date.now() - t0,
+      };
+    });
+  }
+
   listChats({ limit = 15 } = {}) {
     return this._enqueue(async () => {
       const t0 = Date.now();

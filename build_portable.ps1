@@ -1,6 +1,6 @@
 ﻿param(
     [switch]$Zip,
-    [string]$Version = "1.0.2"
+    [string]$Version = "1.1.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -39,6 +39,7 @@ New-Item -ItemType Directory -Path (Join-Path $AppDir "assets") -Force | Out-Nul
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\gemini") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\chatgpt") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\packs") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\tts") -Force | Out-Null
 
 Copy-Item -Path (Join-Path $ShellDir "src\*") -Destination (Join-Path $AppDir "src") -Recurse -Force
 Copy-Item -Path (Join-Path $ShellDir "assets\*") -Destination (Join-Path $AppDir "assets") -Recurse -Force

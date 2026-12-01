@@ -10,6 +10,7 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 const { packCodeContext } = require("./code_packer");
 const { loadSessions, findSession, upsertSession } = require("./session_store");
+const { runBatchTtsScript } = require("./tts_runner");
 
 const PORT = Number(process.env.AI_SHELL_PORT || 19450);
 const APPDATA = process.env.APPDATA || path.join(process.env.USERPROFILE || process.env.HOME || ".", "AppData", "Roaming");
@@ -117,7 +118,26 @@ function parseArgs(argv) {
     else if (a === "--pack") opts.packPaths.push(argv[++i]);
     else if (a === "--compress") opts.compress = true;
     else if (a === "--outline") opts.outline = true;
-    else if (a === "--style" || a === "--pack-style") opts.packStyle = argv[++i];
+    else if (a === "--style") {
+      const val = argv[++i];
+      opts.packStyle = val;
+      opts.ttsStyle = val;
+    }
+    else if (a === "--pack-style") opts.packStyle = argv[++i];
+    else if (a === "--voice-style") opts.ttsStyle = argv[++i];
+    else if (a === "--voice" || a === "-v") opts.voice = argv[++i];
+    else if (a === "--lang") opts.lang = argv[++i];
+    else if (a === "--format") opts.format = argv[++i];
+    else if (a === "--text") opts.text = argv[++i];
+    else if (a === "--text-file") opts.textFile = argv[++i];
+    else if (a === "--script") opts.script = argv[++i];
+    else if (a === "--message-id") opts.messageId = argv[++i];
+    else if (a === "--cooldown") opts.cooldownSec = Number(argv[++i]);
+    else if (a === "--loudnorm") opts.loudnorm = true;
+    else if (a === "--no-cache") opts.noCache = true;
+    else if (a === "--allow-api-key") opts.allowApiKey = true;
+    else if (a === "--speaker1-voice") opts.speaker1Voice = argv[++i];
+    else if (a === "--speaker2-voice") opts.speaker2Voice = argv[++i];
     else if (a === "--include") opts.include.push(argv[++i]);
     else if (a === "--ignore") opts.ignore.push(argv[++i]);
     else if (a === "--packer") opts.packer = argv[++i];
@@ -227,16 +247,29 @@ Usage:
   ai-cli <global-cmd> [options]
   ai-cli gemini <cmd> [options]
   ai-cli chatgpt <cmd> [options]
+  ai-cli tts [subcmd|text] [options]
 
 Global Commands:
-  status [--start]                                 Unified status of Gemini + ChatGPT & total RAM
-  warm [all|gemini|chatgpt]                        Start hidden daemon & pre-warm web pages (fast warm runs)
+  status [--start]                                 Unified status of Gemini + ChatGPT + AI Studio TTS & total RAM
+  warm [all|gemini|chatgpt|aistudio]               Start hidden daemon & pre-warm web pages ('all' = gemini + chatgpt)
   pack <path1> [path2 ...] [pack-options]          Pack multiple files/dirs into ONE AI-ready .md/.xml file
   sessions [--provider all|gemini|chatgpt] [-l N]  List saved async sessions (job_id, chat_url, status)
   fetch <job_id|chat_url|uuid> [--out-md file.md]  Fetch result of a submitted/timed-out session (fast Hybrid API first)
   metrics                                          Full process-tree RAM breakdown
-  purge [--provider all|gemini|chatgpt] [--http-cache] [--evict]
+  purge [--provider all|gemini|chatgpt|aistudio] [--http-cache] [--evict]
   quit                                             Flush all cookies & exit cleanly (0 MB RAM)
+
+TTS Commands ($0 Speech Generation — AI Studio 2,000+ voices / ChatGPT 9 voices / Gemini 0.3s direct):
+  tts voices [--provider all|aistudio|chatgpt|gemini]
+                                                   List available voices, styles & locales across TTS engines
+  tts "<text>" [--provider aistudio|gemini|chatgpt] [--voice <name>] [--style "..."] [--lang fr-FR] [--out <file>]
+                                                   Synthesize single text ($0; default provider: aistudio)
+  tts --text-file <file.txt> [tts-options]         Synthesize UTF-8 text from file
+  tts --chat-url <chatgpt_url> [--voice orbit]     Synthesize existing ChatGPT assistant reply (0 LLM turns)
+  tts --script <voice_script.json> [--out <dir>] [--loudnorm] [--no-cache] [--cooldown 4]
+                                                   Batch render multi-scene/multi-speaker script with SHA-256 resume,
+                                                   timeline.json & automatic FFmpeg concat (-14 LUFS with --loudnorm)
+  tts show | hide | status | warm | purge          Control lazy-load AI Studio TTS window (e.g. open Voice Design)
 
 Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
   status [--start]                                 Check provider login, durability & window state
@@ -507,7 +540,7 @@ async function main() {
   const first = argv[0].toLowerCase();
   let out;
 
-  if (first === "gemini" || first === "chatgpt") {
+  if (first === "gemini" || first === "chatgpt" || first === "aistudio") {
     const subCmd = (argv[1] || "help").toLowerCase();
     if (subCmd === "help" || subCmd === "-h" || subCmd === "--help") {
       printHelp();
@@ -608,6 +641,145 @@ async function main() {
           (tSec + 180) * 1000
         );
         out = maybeWriteOutMd(colRes, opts.outMd);
+        break;
+      }
+      case "tts": {
+        const sub = (positional[0] || "").toLowerCase();
+
+        // Utility subcommands for TTS / AI Studio window
+        if (sub === "show" || sub === "hide" || sub === "status" || sub === "warm" || sub === "purge") {
+          out = await runProviderCmd("aistudio", sub, positional.slice(1), opts);
+          break;
+        }
+
+        if (sub === "voices") {
+          const prov = String(opts.provider || positional[1] || "all").toLowerCase();
+          const geminiLocales = {
+            ok: true,
+            provider: "gemini",
+            engine: "XqA3Ic batchexecute (0.2-0.4s, 0 LLM turns, 1 voice per locale)",
+            formats: ["mp3", "ogg"],
+            sample_locales: ["vi-VN", "fr-FR", "fr-CA", "en-US", "en-GB", "ja-JP", "ko-KR", "de-DE", "es-ES", "zh-CN"],
+          };
+          if (prov === "gemini") {
+            out = geminiLocales;
+            break;
+          }
+          await ensureShellRunning(true);
+          if (prov === "aistudio") {
+            out = await httpJson("GET", "/api/aistudio/voices", null, 15000);
+          } else if (prov === "chatgpt") {
+            out = await httpJson("GET", "/api/chatgpt/voices", null, 25000);
+          } else if (prov === "all") {
+            const [aistudio, chatgpt] = await Promise.all([
+              httpJson("GET", "/api/aistudio/voices", null, 15000).catch((e) => ({ ok: false, error: e.message })),
+              httpJson("GET", "/api/chatgpt/voices", null, 25000).catch((e) => ({ ok: false, error: e.message })),
+            ]);
+            out = { ok: true, providers: { aistudio, chatgpt, gemini: geminiLocales } };
+          } else {
+            throw new Error(`Unsupported TTS provider '${prov}'. Valid: all, aistudio, chatgpt, gemini`);
+          }
+          break;
+        }
+
+        // Batch YouTube / documentary script mode
+        if (opts.script) {
+          await ensureShellRunning(true);
+          const tSec = Number(opts.timeoutSec || 120);
+          out = await runBatchTtsScript({
+            scriptPath: opts.script,
+            providerOverride: opts.provider || "",
+            voiceOverride: opts.voice || "",
+            langOverride: opts.lang || "",
+            formatOverride: opts.format || "",
+            outDir: opts.outDir || "",
+            loudnorm: Boolean(opts.loudnorm),
+            noCache: Boolean(opts.noCache),
+            cooldownSec: opts.cooldownSec,
+            timeoutSec: tSec,
+            allowApiKey: Boolean(opts.allowApiKey),
+            callProviderTts: (prov, payload) => httpJson("POST", `/api/${prov}/tts`, payload, (tSec + 120) * 1000),
+          });
+          break;
+        }
+
+        // Single-shot TTS mode
+        let text = "";
+        if (opts.textFile) text = fs.readFileSync(path.resolve(opts.textFile), "utf-8").trim();
+        else if (typeof opts.text === "string" && opts.text.length > 0) text = opts.text;
+        else if (positional.length > 0) text = positional.join(" ").trim();
+
+        let provider = String(opts.provider || "").toLowerCase();
+        if (!provider) {
+          if (opts.chatUrl && /chatgpt\.com|chat\.openai\.com/i.test(opts.chatUrl)) provider = "chatgpt";
+          else provider = "aistudio";
+        }
+        if (!["aistudio", "gemini", "chatgpt"].includes(provider)) {
+          throw new Error(`Unsupported TTS provider '${provider}'. Valid: aistudio, gemini, chatgpt`);
+        }
+        if (!text && !(provider === "chatgpt" && opts.chatUrl)) {
+          throw new Error('Usage: ai-cli tts "<text>" [--provider aistudio|gemini|chatgpt] [--voice <name>] [--style "..."] [--out <file>] OR ai-cli tts --script <voice_script.json>');
+        }
+
+        let outputPath = "";
+        if (opts.outDir) {
+          const absOut = path.resolve(opts.outDir);
+          if (/\.(wav|mp3|ogg|aac)$/i.test(absOut)) {
+            outputPath = absOut;
+          } else {
+            const defExt = provider === "aistudio" ? "wav" : opts.format === "ogg" ? "ogg" : opts.format === "aac" ? "aac" : "mp3";
+            fs.mkdirSync(absOut, { recursive: true });
+            outputPath = path.join(absOut, `tts_${provider}_${Date.now()}.${defExt}`);
+          }
+        }
+
+        const tSec = Number(opts.timeoutSec || (provider === "gemini" ? 30 : 120));
+        await ensureShellRunning(true);
+
+        if (provider === "aistudio") {
+          out = await httpJson(
+            "POST",
+            "/api/aistudio/tts",
+            {
+              text,
+              voice: opts.voice || opts.speaker1Voice || "",
+              style: opts.ttsStyle || "",
+              speaker1_voice: opts.speaker1Voice || "",
+              speaker2_voice: opts.speaker2Voice || "",
+              output_path: outputPath,
+              timeout_sec: tSec,
+              allow_api_key: Boolean(opts.allowApiKey),
+            },
+            (tSec + 120) * 1000
+          );
+        } else if (provider === "gemini") {
+          out = await httpJson(
+            "POST",
+            "/api/gemini/tts",
+            {
+              text,
+              lang: opts.lang || "vi-VN",
+              format: opts.format || (outputPath.toLowerCase().endsWith(".ogg") ? "ogg" : "mp3"),
+              output_path: outputPath,
+            },
+            60000
+          );
+        } else {
+          out = await httpJson(
+            "POST",
+            "/api/chatgpt/tts",
+            {
+              text,
+              chat_url: opts.chatUrl || "",
+              message_id: opts.messageId || "",
+              voice: opts.voice || "glimmer",
+              format: opts.format || (outputPath.toLowerCase().endsWith(".aac") ? "aac" : "mp3"),
+              output_path: outputPath,
+              timeout_sec: tSec,
+            },
+            (tSec + 120) * 1000
+          );
+        }
         break;
       }
       case "metrics":

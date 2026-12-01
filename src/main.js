@@ -2,6 +2,7 @@ const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require(
 const path = require("node:path");
 const { WorkerManager: GeminiWorkerManager } = require("./providers/gemini_manager");
 const { ChatGPTWorkerManager } = require("./providers/chatgpt_manager");
+const { AIStudioTTSManager } = require("./providers/aistudio_tts_manager");
 const { GEMINI_APP_URL } = require("./providers/gemini_selectors");
 const { CHATGPT_HOME_URL } = require("./providers/chatgpt_selectors");
 const { startLoopbackServer } = require("./loopback_server");
@@ -59,8 +60,14 @@ if (!gotLock) {
     envNum("CHATGPT_MIN_INTERVAL_MS", 3000),
     { ...sharedOpts, appUrl: process.env.CHATGPT_APP_URL_OVERRIDE || "" }
   );
+  const aistudio = new AIStudioTTSManager(
+    "persist:gemini",
+    path.join(DEFAULT_OUT_DIR, "tts"),
+    envNum("AISTUDIO_MIN_INTERVAL_MS", 3500),
+    { ...sharedOpts }
+  );
 
-  const providers = { gemini, chatgpt };
+  const providers = { gemini, chatgpt, aistudio };
 
   function openSignInDialog() {
     if (signInWin && !signInWin.isDestroyed()) {
@@ -96,6 +103,7 @@ if (!gotLock) {
     }
     await gemini.disposeAll();
     await chatgpt.disposeAll();
+    await aistudio.disposeAll();
     if (loopback && loopback.server) {
       try {
         loopback.server.close();
@@ -131,6 +139,7 @@ if (!gotLock) {
   app.on("child-process-gone", (_event, details) => {
     gemini.recordChildProcessGone(details);
     chatgpt.recordChildProcessGone(details);
+    aistudio.recordChildProcessGone(details);
   });
 
   app.on("second-instance", (_event, argv) => {
@@ -162,6 +171,7 @@ if (!gotLock) {
           click: () => {
             gemini.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
             chatgpt.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
+            aistudio.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
           },
         },
         { label: "Quit (Flush All Cookies & Exit)", click: () => gracefulQuit() },

@@ -2673,6 +2673,146 @@ class ChatGPTWorkerManager {
     });
   }
 
+  listVoices() {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const win = this.ensureMainWindow({ show: false });
+      const wc = await this._ensureChatGPTOrigin(win);
+      const r = await this._fetchApiJson(wc, "/backend-api/settings/voices");
+      if (!r.ok || !r.data) throw new Error(`Failed to list ChatGPT voices (${r.status}): ${r.error || "unknown"}`);
+      const voices = Array.isArray(r.data.voices)
+        ? r.data.voices.map((v) => ({ voice: v.voice, name: v.name, description: v.description || "" }))
+        : [];
+      return { ok: true, provider: "chatgpt", elapsed_ms: Date.now() - t0, count: voices.length, voices };
+    });
+  }
+
+  synthesize({ text = "", chat_url = "", message_id = "", voice = "glimmer", format = "mp3", output_path = "", timeout_sec = 90 } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const fmt = String(format || "mp3").toLowerCase() === "aac" ? "aac" : "mp3";
+      const voiceId = String(voice || "glimmer").trim().toLowerCase();
+      let win = this.ensureMainWindow({ show: false });
+      let wc = await this._ensureChatGPTOrigin(win);
+
+      let convId = "";
+      let msgId = String(message_id || "").trim();
+      let targetUrl = String(chat_url || "").trim();
+
+      // If no existing chat_url is provided, create 1 ultra-fast verbatim turn on gpt-5.6-sol + instant
+      if (!targetUrl && !msgId) {
+        const rawText = String(text || "").trim();
+        if (!rawText) throw new Error("Provide either 'text' or 'chat_url' for ChatGPT TTS");
+        const verbatimPrompt =
+          "Repeat the EXACT text below verbatim (100% identical words, punctuation, and language). Do NOT add any greeting, intro, quotes, explanation, or extra characters:\n\n" +
+          rawText;
+        const sub = await this._submitInternal({
+          prompt: verbatimPrompt,
+          mode: "chat",
+          model: "gpt-5.6-sol",
+          effort: "instant",
+        });
+        const col = await this._collectInternal({
+          job_id: sub.job_id,
+          chat_url: sub.chat_url,
+          mode: "chat",
+          timeout_sec: Math.min(90, Number(timeout_sec) || 90),
+        });
+        if (!col || !col.ok) throw new Error(`ChatGPT verbatim TTS turn failed: ${col?.error || "unknown"}`);
+        targetUrl = col.chat_url || sub.chat_url;
+        // Re-acquire live webContents in case post-task memory health recycled the renderer
+        win = this.ensureMainWindow({ show: false });
+        wc = await this._ensureChatGPTOrigin(win);
+      }
+
+      const idMatch = targetUrl.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
+      if (!idMatch) throw new Error("Could not resolve ChatGPT conversation UUID for TTS");
+      convId = idMatch[1];
+
+      // Resolve final eligible assistant message_id (end_turn !== false) via Hybrid API (with brief retry for fresh chats)
+      if (!msgId) {
+        let conv = null;
+        for (let attempt = 0; attempt < 3; attempt++) {
+          if (attempt > 0) {
+            await delay(600 * attempt);
+            win = this.ensureMainWindow({ show: false });
+            wc = await this._ensureChatGPTOrigin(win);
+          }
+          conv = await this._fetchApiJson(wc, `/backend-api/conversation/${convId}`);
+          if (conv && conv.ok && conv.data) break;
+          if (conv && conv.status && conv.status !== 404 && conv.status !== 429 && conv.status !== 500 && conv.status !== 502 && conv.status !== 503) break;
+        }
+        if (!conv || !conv.ok || !conv.data) {
+          throw new Error(`Failed to fetch conversation ${convId} (${conv?.status ?? 0}): ${conv?.error || "unknown"}`);
+        }
+        let cur = conv.data.current_node;
+        const guard = new Set();
+        while (cur && conv.data.mapping && conv.data.mapping[cur] && !guard.has(cur)) {
+          guard.add(cur);
+          const m = conv.data.mapping[cur].message;
+          const parts = Array.isArray(m?.content?.parts) ? m.content.parts.filter((p) => typeof p === "string").join(" ").trim() : "";
+          if (m?.author?.role === "assistant" && m?.end_turn !== false && parts.length > 0) {
+            msgId = m.id;
+            break;
+          }
+          cur = conv.data.mapping[cur].parent;
+        }
+        if (!msgId) throw new Error(`No eligible final assistant message found in conversation ${convId}`);
+      }
+
+      // Stream full audio from /backend-api/synthesize using Bearer token
+      const token = await this._getAccessToken(wc);
+      if (!token) throw new Error("AUTH_REQUIRED: Could not obtain ChatGPT access token");
+
+      const synthUrl = `/backend-api/synthesize?message_id=${encodeURIComponent(msgId)}&conversation_id=${encodeURIComponent(convId)}&voice=${encodeURIComponent(voiceId)}&format=${encodeURIComponent(fmt)}`;
+      const audioRes = await wc.executeJavaScript(
+        `(async () => {
+          const r = await fetch(${JSON.stringify(synthUrl)}, {
+            headers: { Authorization: 'Bearer ' + ${JSON.stringify(token)} },
+            credentials: 'include',
+          });
+          if (!r.ok) {
+            const txt = await r.text().catch(() => '');
+            return { ok: false, status: r.status, error: txt.slice(0, 300) };
+          }
+          const ct = r.headers.get('content-type') || '';
+          const buf = await r.arrayBuffer();
+          const bytes = new Uint8Array(buf);
+          let bin = '';
+          for (let i = 0; i < bytes.length; i += 0x8000) {
+            bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+          }
+          return { ok: true, status: r.status, ct, bytes: bytes.length, b64: btoa(bin) };
+        })()`,
+        true
+      );
+
+      if (!audioRes || !audioRes.ok || !audioRes.b64) {
+        throw new Error(`ChatGPT synthesize failed (${audioRes?.status || 0}): ${audioRes?.error || "unknown"}`);
+      }
+
+      const buf = Buffer.from(audioRes.b64, "base64");
+      const outDir = this.defaultOutDir || path.join(app.getPath("temp"), "ai-web-shell", "tts");
+      const finalPath = output_path ? path.resolve(output_path) : path.join(outDir, `chatgpt_tts_${voiceId}_${Date.now()}.${fmt}`);
+      fs.mkdirSync(path.dirname(finalPath), { recursive: true });
+      fs.writeFileSync(finalPath, buf);
+
+      return {
+        ok: true,
+        provider: "chatgpt",
+        cost_usd: 0,
+        voice: voiceId,
+        format: fmt,
+        conversation_id: convId,
+        message_id: msgId,
+        chat_url: targetUrl,
+        file_path: finalPath,
+        bytes: buf.length,
+        elapsed_ms: Date.now() - t0,
+      };
+    });
+  }
+
   listJobs() {
     this._pruneJobs();
     return Array.from(this.jobs.values()).map((j) => ({

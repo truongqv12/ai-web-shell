@@ -12,6 +12,11 @@ Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **
 - **Zero-Dependency Code Packer (`--pack` / `pack`)**: Repomix-style single-file `.md`/`.xml` bundler with `.gitignore`, `--compress`, `--outline`, and automatic secret redaction.
 - **Async Session Store (`sessions` & `fetch` & `--out-md`)**: Every `submit`/`run` persists `{ job_id, chat_url, conversation_id, status }` to `%APPDATA%\ai-web-shell\sessions.json` and returns structured `timed_out: true` JSON with `chat_url` instead of losing long jobs.
 - **Full Media & Research**: Multi-ref images (up to 10 files on Gemini), Veo video + `.mp4+.jpg` motion transfer, Lyria music, Gemini & ChatGPT Deep Research (including nested `skybridge` iframe extraction).
+- **Unified $0 Multi-Engine TTS (`ai-cli tts`)**:
+  - **`aistudio`** (*default*, Google AI Studio **`Gemini 3.8 Flash TTS`**): **2,000+ voices** + Voice Design, per-line Style/Emotion prompts, `<sigh>`/`<chuckle>`/`<gasp>`/`<laugh>`, 2-speaker dialog, lossless `.wav`, strict `No API key selected` (`$0`) billing guard.
+  - **`chatgpt`**: **9 Neural voices** (`maple`, `glimmer`/Sol, `juniper`, `cove`, `ember`, `orbit`/Spruce, `breeze`, `fathom`/Arbor, `vale`) via `/backend-api/synthesize` (0 LLM turns on existing `--chat-url` or raw `--text`).
+  - **`gemini`**: **0.2–0.4s** direct `XqA3Ic` RPC (`0` LLM turns, 100% verbatim `.mp3`/`.ogg`, any locale `vi-VN`, `fr-FR`, `fr-CA`, `ja-JP`, etc.).
+  - **Batch Production (`--script voice_script.json`)**: SHA-256 scene caching + resume (`manifest.json`), Remotion/FFmpeg `timeline.json`, and automatic FFmpeg concat with `pause_after_ms` silence + `--loudnorm` (`-14 LUFS` YouTube standard).
 
 ---
 
@@ -24,7 +29,7 @@ irm https://raw.githubusercontent.com/truongqv12/ai-web-shell/main/install.ps1 |
 Automatically downloads the latest `AIWebShell-Portable-*-win-x64.zip` from GitHub Releases into `%LOCALAPPDATA%\AIWebShell`, sets `AI_CLI` & `PATH`, and installs/links the **`ai-web-shell`** skill to **Antigravity (`.gemini`), Claude Code (`.claude`), Codex (`.codex`), Cursor (`.cursor`), and `.agents`**.
 
 ### Option 2: Manual Portable ZIP Download
-1. Download `AIWebShell-Portable-v1.0.2-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
+1. Download `AIWebShell-Portable-v1.1.0-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
 2. Extract anywhere (e.g. `C:\Tools\AIWebShell`).
 3. Double-click **`INSTALL.cmd`** (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`).
 4. Launch **`START_AI_SHELL.cmd`** once to sign in or import cookies for Gemini and/or ChatGPT.
@@ -51,7 +56,7 @@ npm run build:release
 ```
 Outputs:
 - `dist\AIWebShell-Portable\`
-- `dist\AIWebShell-Portable-v1.0.2-win-x64.zip`
+- `dist\AIWebShell-Portable-v1.1.0-win-x64.zip`
 
 ## Security & Session Privacy
 - Cookies, Chromium profiles, `loopback.token`, and `sessions.json` are stored exclusively in `%APPDATA%\ai-web-shell\` (encrypted by Windows DPAPI per user/machine) and are never included in Git or release archives.

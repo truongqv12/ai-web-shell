@@ -92,7 +92,8 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
       if (req.method === "POST" && urlPath === "/warm") {
         const body = await readJsonBody(req);
         const target = String(body.provider || "all").toLowerCase();
-        const names = Object.keys(providers).filter((n) => target === "all" || target === n);
+        // Keep 'all' lean (gemini + chatgpt); warm 'aistudio' only when explicitly requested
+        const names = Object.keys(providers).filter((n) => (target === "all" ? n === "gemini" || n === "chatgpt" : target === n));
         const entries = await Promise.all(
           names.map(async (name) => {
             try {
@@ -132,7 +133,7 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
       }
 
       // ==================== PROVIDER-SCOPED ROUTES: /api/:provider/... ====================
-      const m = urlPath.match(/^\/api\/(gemini|chatgpt)(\/.*)$/);
+      const m = urlPath.match(/^\/api\/(gemini|chatgpt|aistudio)(\/.*)$/);
       if (!m) {
         return sendJson(res, 404, { ok: false, error: `Unknown route: ${urlPath}` });
       }
@@ -162,6 +163,9 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
         const limit = Number(u.searchParams.get("limit") || 20);
         const offset = Number(u.searchParams.get("offset") || 0);
         return sendJson(res, 200, await mgr.listChats({ limit, offset }));
+      }
+      if (req.method === "GET" && subPath === "/voices" && typeof mgr.listVoices === "function") {
+        return sendJson(res, 200, await mgr.listVoices());
       }
 
       if (req.method !== "POST") {
@@ -205,6 +209,14 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
       }
       if (subPath === "/close-job") {
         return sendJson(res, 200, mgr.closeJob(body.job_id));
+      }
+      if (subPath === "/tts") {
+        if (providerName === "gemini" && typeof mgr.synthesizeText === "function") {
+          return sendJson(res, 200, await mgr.synthesizeText(body || {}));
+        }
+        if ((providerName === "chatgpt" || providerName === "aistudio") && typeof mgr.synthesize === "function") {
+          return sendJson(res, 200, await mgr.synthesize(body || {}));
+        }
       }
 
       // ChatGPT Projects & Hybrid Read routes

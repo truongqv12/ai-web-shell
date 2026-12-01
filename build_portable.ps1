@@ -1,6 +1,6 @@
 ﻿param(
     [switch]$Zip,
-    [string]$Version = "1.1.0"
+    [string]$Version = "1.1.1"
 )
 
 $ErrorActionPreference = "Stop"
@@ -8,29 +8,36 @@ $ErrorActionPreference = "Stop"
 $ShellDir = Split-Path -Parent $MyInvocation.MyCommand.Path
 $LocalElectronDist = Join-Path $ShellDir "node_modules\electron\dist"
 $FallbackElectronDist = Join-Path (Split-Path -Parent $ShellDir) "gemini_shell\node_modules\electron\dist"
-$ElectronDist = if (Test-Path (Join-Path $LocalElectronDist "electron.exe")) { $LocalElectronDist } else { $FallbackElectronDist }
 $OutDir = Join-Path $ShellDir "dist\AIWebShell-Portable"
+$ElectronDist = if (Test-Path (Join-Path $LocalElectronDist "electron.exe")) { $LocalElectronDist } elseif (Test-Path (Join-Path $FallbackElectronDist "electron.exe")) { $FallbackElectronDist } else { "" }
+$ReusePortableRuntime = (-not $ElectronDist) -and (Test-Path (Join-Path $OutDir "AIWebShell.exe"))
 
-if (-not (Test-Path (Join-Path $ElectronDist "electron.exe"))) {
+if (-not $ElectronDist -and -not $ReusePortableRuntime) {
     throw "Electron dist not found. Run 'npm install' inside $ShellDir first."
 }
 
-Write-Host "[1/5] Cleaning $OutDir ..."
+Write-Host "[1/5] Preparing $OutDir ..."
 $running = Get-Process -Name "AIWebShell" -ErrorAction SilentlyContinue
 if ($running) {
-    Write-Host "      Stopping running AIWebShell process(es) before clean build..."
+    Write-Host "      Stopping running AIWebShell process(es) before build..."
     $running | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Milliseconds 1200
 }
-if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
-New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
-
-Write-Host "[2/5] Copying single shared Electron runtime from $ElectronDist ..."
-Copy-Item -Path (Join-Path $ElectronDist "*") -Destination $OutDir -Recurse -Force
-Rename-Item -Path (Join-Path $OutDir "electron.exe") -NewName "AIWebShell.exe"
-
-$DefaultAsar = Join-Path $OutDir "resources\default_app.asar"
-if (Test-Path $DefaultAsar) { Remove-Item -Force $DefaultAsar }
+if ($ReusePortableRuntime) {
+    Write-Host "[2/5] Reusing existing Electron runtime in $OutDir (cleaning app & outputs) ..."
+    foreach ($sub in @("resources\app", "outputs", "skills")) {
+        $p = Join-Path $OutDir $sub
+        if (Test-Path $p) { Remove-Item -Recurse -Force $p }
+    }
+} else {
+    if (Test-Path $OutDir) { Remove-Item -Recurse -Force $OutDir }
+    New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
+    Write-Host "[2/5] Copying single shared Electron runtime from $ElectronDist ..."
+    Copy-Item -Path (Join-Path $ElectronDist "*") -Destination $OutDir -Recurse -Force
+    Rename-Item -Path (Join-Path $OutDir "electron.exe") -NewName "AIWebShell.exe"
+    $DefaultAsar = Join-Path $OutDir "resources\default_app.asar"
+    if (Test-Path $DefaultAsar) { Remove-Item -Force $DefaultAsar }
+}
 
 Write-Host "[3/5] Installing unified Gemini + ChatGPT app into resources\app ..."
 $AppDir = Join-Path $OutDir "resources\app"

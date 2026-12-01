@@ -1,7 +1,7 @@
 ---
 name: ai-web-shell
 description: >-
-  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` for Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video including .mp4+image motion transfer, Lyria music, Deep Research, model/effort, multi-turn same-session), ChatGPT Web (Projects management: list/create projects, read/update project instructions, upload files to project sources, run chats inside a specific project; GPT-6.2 / GPT-6 / GPT-5.6 Sol, Thinking Effort slider instant/medium/high, Create image, Web search, Deep research), AND $0 Multi-Engine TTS (`ai-cli tts` via AI Studio Gemini 3.8 Flash TTS 2,000+ voices/Style/multi-speaker, ChatGPT 9 Neural voices, Gemini 0.3s direct XqA3Ic, plus batch YouTube `voice_script.json` with SHA-256 resume, `timeline.json` and FFmpeg `-14 LUFS` concat). Zero MCP startup overhead. Use whenever the user asks to call Gemini Web or ChatGPT, manage ChatGPT Projects, synthesize expressive $0 TTS/voiceovers, generate images/Veo videos/motion transfer/Deep Research via their web accounts, import cookies, or manage the local AI Web Shell daemon.
+  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` for Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video including .mp4+image motion transfer, Lyria music, Deep Research, model/effort, multi-turn same-session), ChatGPT Web (Projects management: list/create projects, read/update project instructions, upload files to project sources, run chats inside a specific project; GPT-6.2 / GPT-6 / GPT-5.6 Sol, Thinking Effort slider instant/medium/high, Create image, Web search, Deep research), AND $0 Multi-Engine TTS (`ai-cli tts` via AI Studio Gemini 3.8 Flash TTS 70 free multilingual voices/Style/multi-speaker, ChatGPT 9 Neural voices, Gemini 0.3s direct XqA3Ic, plus batch YouTube `voice_script.json` with SHA-256 resume, `timeline.json` and FFmpeg `-14 LUFS` concat). Zero MCP startup overhead. Use whenever the user asks to call Gemini Web or ChatGPT, manage ChatGPT Projects, synthesize expressive $0 TTS/voiceovers, generate images/Veo videos/motion transfer/Deep Research via their web accounts, import cookies, or manage the local AI Web Shell daemon.
 ---
 
 # AI Web Shell — Unified Portable CLI (`ai-cli`)
@@ -140,18 +140,25 @@ All 3 engines run at **`$0` cost** using your existing web logins (lazy-load: AI
 
 | Engine (`--provider`) | Cost & Guard | Voices & Strengths | Output |
 | --- | --- | --- | --- |
-| **`aistudio`** *(default — best for YouTube / storytelling)* | `$0` (strict `No API key selected` guard) | **Gemini 3.8 Flash TTS**, **2,000+ voices** + Voice Design, per-line `--style` emotion/pacing prompts, `<sigh>`/`<chuckle>`/`<gasp>`/`<laugh>`, 2-speaker dialog | Lossless `.wav` |
-| **`chatgpt`** *(clean narrator / read existing chat)* | `$0` (Plus/Pro web) | **9 Neural voices**: `maple`, `glimmer` (Sol), `juniper`, `cove`, `ember`, `orbit` (Spruce), `breeze`, `fathom` (Arbor), `vale` (0 LLM turns if `--chat-url` passed) | `.mp3` / `.aac` |
-| **`gemini`** *(instant draft / verbatim)* | `$0` (`XqA3Ic` direct RPC) | **0.2–0.4s**, 0 LLM turns, 100% verbatim, 1 voice per `--lang` (`vi-VN`, `fr-FR`, `fr-CA`, `ja-JP`, `en-US`...) | `.mp3` / `.ogg` |
+| **`aistudio`** *(default — best for YouTube / storytelling)* | `$0` (strict `No API key selected` guard) | **Gemini 3.8 Flash TTS**: **70 free multilingual voices** (`Arlo..Zuri` + `Achernar..Zubenelgenubi` — all speak French, Japanese, Vietnamese, English natively!), per-line `--style` emotion/pacing prompts, `<sigh>`/`<chuckle>`/`<gasp>`/`<laugh>`, 2-speaker dialog *(extended 2,000+ language-filtered catalog & Voice Design require Paid Key via `--allow-api-key`)* | Lossless `.wav` |
+| **`chatgpt`** *(read existing chat / English)* | `$0` (Plus/Pro web) | **9 Neural voices**: `maple`, `glimmer` (Sol), `juniper`, `cove`, `ember`, `orbit` (Spruce), `breeze`, `fathom` (Arbor), `vale` (0 LLM turns if `--chat-url` passed; note: slight non-native accent on French — prefer `aistudio` for native French) | `.mp3` / `.aac` |
+| **`gemini`** *(instant draft / verbatim)* | `$0` (`XqA3Ic` direct RPC) | **0.2–1.6s** (`~11x` realtime), 0 LLM turns, 100% verbatim, 1 voice per `--lang` (`vi-VN`, `fr-FR`, `fr-CA`, `ja-JP`, `en-US`...) — ideal for ultra-fast video timing drafts | `.mp3` / `.ogg` |
+
+- **Auditioned Top `$0` Voices (`aistudio`)**:
+  - **Male Documentary / Narrator**: `Riko` (*#1 verified Metropolitan French Arte/France 5 baritone*), `Brio` (*intimate podcast*), `Cruz` (*deep poised*), `Charon` / `Enceladus` (*lower-pitch informative/breathy*).
+  - **Female Documentary / Narrator**: `Tova` (*#1 verified warm France Inter/Arte female*), `Gacrux` (*mature*).
+  - **Elderly / Witness / Character**: `Neno` (*deep velvety*), `Algenib` (*gravelly lower pitch*).
+- **Native Slow-Pacing Rule (No FFmpeg `atempo` distortion needed)**: Do NOT write numeric speeds like `"135 WPM"` in `--style` (TTS ignores numbers). Describe acoustic feel (`"Speak very slowly, softly, deliberately, long thoughtful silent pauses, never rush"`) + add `...` and paragraph breaks in text + set `pause_after_ms: 800-1200` between scenes in `voice_script.json`.
 
 ```powershell
-# List voices, styles & locales
+# List voices, styles & locales (pass --lang "English (US)" --limit 70 to fetch all 70 free AI Studio voices live)
 & $AI tts voices --provider all
+& $AI tts voices --provider aistudio --lang "English (US)" --limit 70
 
 # Expressive single-line TTS via AI Studio Gemini 3.8 Flash TTS ($0)
-& $AI tts "Il y a cinquante ans, on achetait un moulin pour toute une vie..." --provider aistudio --voice Cruz --style "Warm French documentary narrator, 55yo, slow nostalgic pacing, pause gently after commas" --out .\out\intro.wav
+& $AI tts "Dans un petit atelier de province... un ancien moulin..." --provider aistudio --voice Riko --style "Speak very slowly, softly, and deliberately in pure Metropolitan French. Contemplative Arte documentary narrator, long thoughtful pauses." --out .\out\intro.wav
 
-# Instant 0.3s verbatim draft via Gemini direct RPC
+# Instant 0.3-1.6s verbatim draft via Gemini direct RPC
 & $AI tts "Bonjour, test rapide." --provider gemini --lang fr-FR --out .\out\draft.mp3
 
 # Synthesize existing ChatGPT reply (0 LLM turns) or raw text with ChatGPT voice
@@ -160,7 +167,7 @@ All 3 engines run at **`$0` cost** using your existing web logins (lazy-load: AI
 # Batch YouTube / Documentary episode (SHA-256 cache/resume + timeline.json + FFmpeg concat + -14 LUFS)
 & $AI tts --script .\voice_script.json --out .\ep01_audio --loudnorm
 
-# Open AI Studio window manually (e.g., to browse 2,000+ voices or use Voice Design)
+# Open AI Studio window manually (e.g., to preview voices or check settings)
 & $AI tts show
 ```
 
@@ -171,8 +178,8 @@ All 3 engines run at **`$0` cost** using your existing web logins (lazy-load: AI
   "provider": "aistudio",
   "default_pause_ms": 550,
   "speakers": {
-    "narrator": { "voice": "Cruz", "default_style": "Warm nostalgic French documentary narrator, slow paced" },
-    "artisan":  { "voice": "Neno", "default_style": "Elderly 75yo French craftsman, gravelly warm voice" }
+    "narrator": { "voice": "Riko", "default_style": "Speak very slowly, softly, deliberately in pure Metropolitan French. Contemplative Arte documentary narrator, long thoughtful pauses" },
+    "artisan":  { "voice": "Neno", "default_style": "Elderly 75yo French craftsman, gravelly warm voice, unhurried nostalgic rhythm" }
   },
   "scenes": [
     { "id": "s01_hook", "speaker": "narrator", "style": "Hushed, reflective", "pause_after_ms": 800, "text": "..." },

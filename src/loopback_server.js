@@ -165,7 +165,11 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
         return sendJson(res, 200, await mgr.listChats({ limit, offset }));
       }
       if (req.method === "GET" && subPath === "/voices" && typeof mgr.listVoices === "function") {
-        return sendJson(res, 200, await mgr.listVoices());
+        const u = new URL(req.url, `http://127.0.0.1:${port}`);
+        const lang = u.searchParams.get("lang") || "";
+        const query = u.searchParams.get("q") || "";
+        const limit = Number(u.searchParams.get("limit") || 60);
+        return sendJson(res, 200, await mgr.listVoices({ lang, query, limit }));
       }
 
       if (req.method !== "POST") {

@@ -667,7 +667,11 @@ async function main() {
           }
           await ensureShellRunning(true);
           if (prov === "aistudio") {
-            out = await httpJson("GET", "/api/aistudio/voices", null, 15000);
+            const qs = [];
+            if (opts.lang) qs.push(`lang=${encodeURIComponent(opts.lang)}`);
+            if (opts.limit) qs.push(`limit=${encodeURIComponent(opts.limit)}`);
+            const suffix = qs.length ? `?${qs.join("&")}` : "";
+            out = await httpJson("GET", `/api/aistudio/voices${suffix}`, null, opts.lang ? 60000 : 15000);
           } else if (prov === "chatgpt") {
             out = await httpJson("GET", "/api/chatgpt/voices", null, 25000);
           } else if (prov === "all") {
@@ -743,6 +747,7 @@ async function main() {
             {
               text,
               voice: opts.voice || opts.speaker1Voice || "",
+              lang: opts.lang || "",
               style: opts.ttsStyle || "",
               speaker1_voice: opts.speaker1Voice || "",
               speaker2_voice: opts.speaker2Voice || "",

@@ -35,6 +35,11 @@ const CURATED_VOICES = Object.freeze([
   { voice: "Hali", style: "Calm and comforting", pitch: "Medium-high", use_case: "Call Center" },
   { voice: "Cleo", style: "Warm and engaging", pitch: "Medium-high", use_case: "Concierge" },
   { voice: "Sola", style: "Gentle and relaxed", pitch: "Very high", use_case: "Tutor" },
+  { voice: "Charon", style: "Informative", pitch: "Lower", use_case: "Documentary" },
+  { voice: "Algenib", style: "Gravelly", pitch: "Lower", use_case: "Elder / Character" },
+  { voice: "Enceladus", style: "Breathy", pitch: "Lower", use_case: "Storyteller" },
+  { voice: "Algieba", style: "Smooth", pitch: "Lower", use_case: "Documentary" },
+  { voice: "Gacrux", style: "Mature", pitch: "Middle", use_case: "Documentary" },
 ]);
 
 function delay(ms) {
@@ -305,21 +310,200 @@ class AIStudioTTSManager {
     return [];
   }
 
-  listVoices() {
-    return {
-      ok: true,
-      provider: "aistudio",
-      model: "gemini-3.8-flash-tts",
-      catalog_size: "2,000+ voices + Voice Design (custom text description)",
-      languages: ["English (US)", "French", "German", "Italian", "Korean", "Spanish", "Japanese", "Hindi", "Portuguese", "Chinese"],
-      multilingual_note: "All voices speak multiple languages (including Vietnamese, French, Japanese, English) regardless of base filter.",
-      styles: [
-        "Approachable", "Articulate", "Authoritative", "Calm", "Casual", "Clear", "Confident",
-        "Crisp", "Direct", "Empathetic", "Energetic", "Even", "Firm", "Friendly", "Gravelly",
-        "Informative", "Intimate", "Resonant", "Smooth", "Soft", "Soothing", "Upbeat", "Warm", "Witty",
-      ],
-      curated_voices: CURATED_VOICES,
-    };
+  async listVoices({ lang = "", query = "", limit = 60 } = {}) {
+    const filterLang = String(lang || "").trim();
+    const filterQuery = String(query || "").trim();
+    if (!filterLang && !filterQuery) {
+      return {
+        ok: true,
+        provider: "aistudio",
+        model: "gemini-3.8-flash-tts",
+        free_voices_count: 70,
+        extended_catalog: "2,000+ language-specific voices + Voice Design (requires Paid API Key via --allow-api-key)",
+        languages: ["English (US)", "French", "German", "Italian", "Korean", "Spanish", "Japanese", "Hindi", "Portuguese", "Chinese"],
+        multilingual_note: "All 70 free $0 voices (40 Gemini 3.8 Flash + 30 classic star voices) are natively multilingual (French, Japanese, Vietnamese, English, etc.). Pass --lang \"English (US)\" --limit 70 to fetch the full live free list.",
+        styles: [
+          "Approachable", "Articulate", "Authoritative", "Calm", "Casual", "Clear", "Confident",
+          "Crisp", "Direct", "Empathetic", "Energetic", "Even", "Firm", "Friendly", "Gravelly",
+          "Informative", "Intimate", "Resonant", "Smooth", "Soft", "Soothing", "Upbeat", "Warm", "Witty",
+        ],
+        curated_voices: CURATED_VOICES,
+      };
+    }
+
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const win = this.ensureMainWindow({ show: false });
+      const wc = win.webContents;
+      await this._openFreshDialog(win);
+
+      // Open Speaker 1 voice drawer
+      const opened = await wc
+        .executeJavaScript(
+          `(() => {
+            const btn = Array.from(document.querySelectorAll('button')).find(b => /speaker\\s*1/i.test(b.innerText || '') && b.getBoundingClientRect().width > 0);
+            if (!btn) return false;
+            btn.scrollIntoView({ block: 'center' });
+            btn.click();
+            return true;
+          })()`,
+          true
+        )
+        .catch(() => false);
+      if (!opened) throw new Error("Could not open AI Studio voice library drawer");
+      await delay(800);
+
+      let langApplied = null;
+      if (filterLang) {
+        langApplied = await this._applyLanguageFilter(wc, filterLang);
+        await delay(900);
+      }
+
+      if (filterQuery) {
+        await wc.executeJavaScript(
+          `(async () => {
+            const inp = document.querySelector('input[aria-label="Search voices"], input[placeholder*="Search" i]');
+            if (!inp) return false;
+            inp.focus();
+            const setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+            setter.call(inp, ${JSON.stringify(filterQuery)});
+            inp.dispatchEvent(new Event('input', { bubbles: true }));
+            await new Promise(r => setTimeout(r, 700));
+            return true;
+          })()`,
+          true
+        );
+      }
+
+      const maxItems = Math.max(1, Math.min(200, Number(limit) || 60));
+      // Close ONLY dropdown menus (mat-menu/listbox), never the voice drawer itself
+      await wc
+        .executeJavaScript(
+          `(() => {
+            if (document.querySelector('.cdk-overlay-container [role="listbox"], .cdk-overlay-container [role="menu"]')) {
+              document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+            }
+          })()`,
+          true
+        )
+        .catch(() => {});
+      await delay(500);
+
+      const voices = await wc.executeJavaScript(
+        `(async () => {
+          const found = new Map();
+          const collect = () => {
+            const btns = Array.from(document.querySelectorAll('button')).filter(el => {
+              const r = el.getBoundingClientRect();
+              const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+              return r.width > 100 && r.height > 28 && /pitch/i.test(t) && !/current voice/i.test(t);
+            });
+            for (const b of btns) {
+              const raw = (b.innerText || '').replace(/\\s+/g, ' ').trim();
+              const name = raw.split(/\\s+/)[0];
+              if (name && name.length >= 2 && !found.has(name)) found.set(name, { voice: name, label: raw });
+            }
+            return btns[0] || null;
+          };
+          const first = collect();
+          let scroller = first?.parentElement || null;
+          while (scroller && scroller.scrollHeight <= scroller.clientHeight + 20) scroller = scroller.parentElement;
+          if (scroller) {
+            for (let step = 0; step < 18 && found.size < ${maxItems}; step++) {
+              const prevTop = scroller.scrollTop;
+              scroller.scrollTop += 600;
+              await new Promise(r => setTimeout(r, 220));
+              collect();
+              if (scroller.scrollTop === prevTop) break;
+            }
+          }
+          if (found.size === 0) {
+            const rightEls = Array.from(document.querySelectorAll('section, aside, mat-sidenav, [class*="drawer" i], [class*="voice" i], [class*="panel" i]'))
+              .filter(el => {
+                const r = el.getBoundingClientRect();
+                return r.left > 650 && r.width > 200 && r.height > 200;
+              })
+              .sort((a, b) => (a.innerText || '').length - (b.innerText || '').length);
+            const panelText = rightEls.length ? (rightEls[rightEls.length - 1].innerText || '').trim().slice(0, 600) : '';
+            return { requires_paid_key: /link a paid key/i.test(panelText), notice: panelText };
+          }
+          return Array.from(found.values()).slice(0, ${maxItems});
+        })()`,
+        true
+      );
+
+      // Close drawer cleanly
+      await wc
+        .executeJavaScript(
+          `(() => {
+            const closeBtn = Array.from(document.querySelectorAll('button'))
+              .find(b => b.getBoundingClientRect().left > 900 && /^close$/i.test((b.innerText || '').trim()));
+            closeBtn?.click();
+          })()`,
+          true
+        )
+        .catch(() => {});
+
+      const list = Array.isArray(voices) ? voices : [];
+      return {
+        ok: true,
+        provider: "aistudio",
+        model: "gemini-3.8-flash-tts",
+        live: true,
+        filter_lang: filterLang || null,
+        lang_applied: langApplied,
+        filter_query: filterQuery || null,
+        count: list.length,
+        elapsed_ms: Date.now() - t0,
+        voices: list,
+        ...(Array.isArray(voices)
+          ? {}
+          : {
+              requires_paid_key: Boolean(voices?.requires_paid_key),
+              notice: voices?.notice || null,
+            }),
+      };
+    });
+  }
+
+  async _applyLanguageFilter(wc, langName) {
+    const target = String(langName || "").trim();
+    if (!target) return null;
+    const clicked = await wc
+      .executeJavaScript(
+        `(() => {
+          const btn = Array.from(document.querySelectorAll('button, [role="combobox"], mat-select')).find(el => {
+            const r = el.getBoundingClientRect();
+            const t = (el.innerText || '').replace(/\\s+/g, ' ').trim();
+            const a = el.getAttribute('aria-label') || '';
+            return r.width > 20 && r.left > 750 && (/language/i.test(t) || /language/i.test(a) || /english|french|japanese|german|spanish|italian|korean|hindi|portuguese|chinese/i.test(t));
+          });
+          if (!btn) return null;
+          btn.click();
+          return (btn.innerText || btn.getAttribute('aria-label') || '').trim();
+        })()`,
+        true
+      )
+      .catch(() => null);
+    if (!clicked) return { ok: false, reason: "lang_dropdown_not_found" };
+    await delay(500);
+
+    const chosen = await wc
+      .executeJavaScript(
+        `(() => {
+          const q = ${JSON.stringify(target.toLowerCase())};
+          const opts = Array.from(document.querySelectorAll('.cdk-overlay-container [role="option"], .cdk-overlay-container [role="menuitem"], .cdk-overlay-container [role="menuitemcheckbox"], .cdk-overlay-container mat-option, .cdk-overlay-container .mat-mdc-menu-content button'))
+            .filter(el => el.getBoundingClientRect().width > 0);
+          const match = opts.find(el => (el.innerText || '').trim().toLowerCase() === q)
+            || opts.find(el => (el.innerText || '').trim().toLowerCase().includes(q));
+          if (!match) return { ok: false, available: opts.map(o => (o.innerText || '').replace(/\\s+/g, ' ').trim()).slice(0, 20) };
+          match.click();
+          return { ok: true, selected: (match.innerText || '').replace(/\\s+/g, ' ').trim() };
+        })()`,
+        true
+      )
+      .catch(() => ({ ok: false }));
+    return chosen;
   }
 
   async waitForCondition(wc, jsExpr, timeoutMs = 20000, intervalMs = 200, label = "condition") {
@@ -405,7 +589,7 @@ class AIStudioTTSManager {
     await delay(250);
   }
 
-  async _selectVoiceForSpeaker(wc, speakerNum, voiceQuery) {
+  async _selectVoiceForSpeaker(wc, speakerNum, voiceQuery, langFilter = "") {
     const query = String(voiceQuery || "").trim();
     if (!query) return null;
 
@@ -439,6 +623,11 @@ class AIStudioTTSManager {
       .catch(() => false);
     if (!opened) return { voice: query, ok: false, reason: "speaker_btn_not_found" };
     await delay(650);
+
+    if (langFilter) {
+      await this._applyLanguageFilter(wc, langFilter).catch(() => {});
+      await delay(750);
+    }
 
     const picked = await wc
       .executeJavaScript(
@@ -504,6 +693,7 @@ class AIStudioTTSManager {
   async synthesize({
     text = "",
     voice = "",
+    lang = "",
     style = "",
     blocks = null,
     speaker1_voice = "",
@@ -571,9 +761,9 @@ class AIStudioTTSManager {
       const sp2TargetVoice = speaker2_voice || validBlocks.find((b) => b.speaker === 2 && b.voice)?.voice || "";
 
       const speakerMeta = {};
-      if (sp1TargetVoice) speakerMeta.speaker1 = await this._selectVoiceForSpeaker(wc, 1, sp1TargetVoice);
+      if (sp1TargetVoice) speakerMeta.speaker1 = await this._selectVoiceForSpeaker(wc, 1, sp1TargetVoice, lang);
       if (sp2TargetVoice && validBlocks.some((b) => b.speaker === 2)) {
-        speakerMeta.speaker2 = await this._selectVoiceForSpeaker(wc, 2, sp2TargetVoice);
+        speakerMeta.speaker2 = await this._selectVoiceForSpeaker(wc, 2, sp2TargetVoice, lang);
       }
 
       // Fill text and per-block Style prompt on every block

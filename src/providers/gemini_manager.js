@@ -10,6 +10,7 @@ const {
   EFFORT_LABELS,
   EFFORT_MENU_LABELS,
   TOOL_SPECS,
+  TASK_TAB_LABELS,
   CONSENT_BUTTON_TEXTS,
   START_RESEARCH_TEXTS,
 } = require("./gemini_selectors");
@@ -1580,6 +1581,31 @@ class WorkerManager {
     await this.dismissModals(webContents);
   }
 
+  async selectTaskMode(webContents) {
+    const labelsJson = JSON.stringify(TASK_TAB_LABELS);
+    const res = await this.waitForCondition(
+      webContents,
+      `(() => {
+        const labels = ${labelsJson};
+        const btns = Array.from(document.querySelectorAll('button.gem-segmented-button-action, button, [role="tab"]'))
+          .filter(el => el.getBoundingClientRect().width > 0 && el.getBoundingClientRect().height > 0);
+        const target = btns.find(el => {
+          const t = (el.innerText || '').trim().toLowerCase();
+          return labels.some(l => t === l.toLowerCase());
+        });
+        if (!target) return null;
+        const already = target.getAttribute('aria-pressed') === 'true' || target.getAttribute('aria-selected') === 'true';
+        if (!already) target.click();
+        return { clicked: !already, label: (target.innerText || '').trim() };
+      })()`,
+      12000,
+      200,
+      "selectTaskMode:tab"
+    );
+    await delay(500);
+    return res?.label || "Nhiệm vụ";
+  }
+
   async _enforceCooldown() {
     if (this.minIntervalMs <= 0 || this.lastTaskFinishedAt === 0) return;
     const elapsed = Date.now() - this.lastTaskFinishedAt;
@@ -1612,7 +1638,7 @@ class WorkerManager {
     return this._prepareFreshChat(win);
   }
 
-  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", chat_url = "", continue_chat = false, dry_run = false, _retryAttempt = 0 }) {
+  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", chat_url = "", continue_chat = false, dry_run = false, tag = "", _retryAttempt = 0 }) {
     await this._enforceCooldown();
     const t0 = Date.now();
 
@@ -1645,12 +1671,27 @@ class WorkerManager {
       throw new Error("AUTH_REQUIRED: Not signed in. Import fresh cookies via gemini_import_cookies or Tray Sign-In dialog.");
     }
 
+    // Detect Gemini Task / Computer ("Nhiệm vụ" / "Máy tính") mode — no model switcher exists in Task mode!
+    const isTaskMode = mode === "task" || mode === "computer";
+    const isExistingComputerThread = Boolean(
+      (chat_url || continue_chat) &&
+        (await wc
+          .executeJavaScript(`Boolean(document.querySelector('button.computer-use-header-button, button.remy-plan-pill'))`, true)
+          .catch(() => false))
+    );
+
     let selectedModel = null;
-    if (model) selectedModel = await this.selectModel(wc, model);
     let selectedEffort = null;
-    const modelNorm = String(model || "").trim().toLowerCase();
-    const isAutoLikeModel = modelNorm === "auto" || modelNorm === "flash-lite" || modelNorm === "3.5-flash-lite";
-    if (effort && !isAutoLikeModel) selectedEffort = await this.selectEffort(wc, effort);
+    let selectedTaskTab = null;
+
+    if (isTaskMode && !chat_url && !continue_chat) {
+      selectedTaskTab = await this.selectTaskMode(wc);
+    } else if (!isTaskMode && !isExistingComputerThread) {
+      if (model) selectedModel = await this.selectModel(wc, model);
+      const modelNorm = String(model || "").trim().toLowerCase();
+      const isAutoLikeModel = modelNorm === "auto" || modelNorm === "flash-lite" || modelNorm === "3.5-flash-lite";
+      if (effort && !isAutoLikeModel) selectedEffort = await this.selectEffort(wc, effort);
+    }
     const tModel = Date.now();
 
     // Select tool mode BEFORE attaching files so mode-specific upload slots/rules apply cleanly
@@ -1884,20 +1925,23 @@ class WorkerManager {
       await win.loadURL(this.appUrl);
       await this.waitForCondition(wc, `Boolean(document.querySelector('.ql-editor'))`, 25000, 150, "retry_stall:editor");
       await delay(1500);
-      return this._submitInternal({ prompt, mode, files, model, effort, chat_url, continue_chat, dry_run, _retryAttempt: _retryAttempt + 1 });
+      return this._submitInternal({ prompt, mode, files, model, effort, chat_url, continue_chat, dry_run, tag, _retryAttempt: _retryAttempt + 1 });
     }
 
     const tSubmit = Date.now();
     const jobId = crypto.randomUUID();
     const chatUrl = wc.getURL();
-    this.jobs.set(jobId, { id: jobId, mode, chatUrl, prevResponseCount, createdAt: tSubmit });
+    const effMode = isTaskMode || isExistingComputerThread ? "task" : mode;
+    this.jobs.set(jobId, { id: jobId, mode: effMode, chatUrl, prevResponseCount, createdAt: tSubmit });
     this._pruneJobs();
     this.lastTaskFinishedAt = tSubmit;
+    const cleanTag = String(tag || "").trim();
     upsertSession({
       job_id: jobId,
       provider: "gemini",
-      mode,
-      model: selectedModel || model || "",
+      mode: effMode,
+      tag: cleanTag || undefined,
+      model: selectedModel || model || (effMode === "task" ? "computer-task" : ""),
       effort: selectedEffort || effort || "",
       chat_url: chatUrl,
       status: "submitted",
@@ -1907,7 +1951,8 @@ class WorkerManager {
     return {
       ok: true,
       job_id: jobId,
-      mode,
+      mode: effMode,
+      tag: cleanTag || null,
       chat_url: chatUrl,
       reset_path: resetPath,
       turn_started: Boolean(turnStarted),
@@ -1915,6 +1960,7 @@ class WorkerManager {
       prev_response_count: prevResponseCount,
       selected_model: selectedModel,
       selected_effort: selectedEffort,
+      selected_task_tab: selectedTaskTab,
       upload_meta: uploadMeta,
       timings_ms: {
         page_ready: tPage - t0,
@@ -2661,6 +2707,472 @@ class WorkerManager {
         bytes: buf.length,
         elapsed_ms: Date.now() - t0,
       };
+    });
+  }
+
+  _normalizeChatUrl(chatUrlOrId) {
+    let target = String(chatUrlOrId || "").trim();
+    if (!target) throw new Error("chat_url, tag, or conversation id is required");
+    if (!/^https?:\/\//i.test(target)) {
+      target = `https://gemini.google.com/app/${target.replace(/^\/+/, "")}`;
+    }
+    return target;
+  }
+
+  async _loadAndHydrateThread(chatUrlOrId, { scrollAll = true } = {}) {
+    const target = this._normalizeChatUrl(chatUrlOrId);
+    const win = this.ensureMainWindow({ show: false });
+    const wc = win.webContents;
+    const cur = (wc.getURL() || "").replace(/\/$/, "");
+    if (cur !== target.replace(/\/$/, "")) {
+      await win.loadURL(target);
+    }
+    await this.waitForCondition(
+      wc,
+      `document.querySelectorAll('user-query, model-response, div.conversation-container').length > 0`,
+      20000,
+      250,
+      "gemini:thread:mount"
+    ).catch(() => false);
+    await delay(scrollAll ? 1000 : 600);
+
+    if (scrollAll) {
+      await wc
+        .executeJavaScript(
+          `(async () => {
+            const scroller = document.querySelector('infinite-scroller, .chat-history, main [class*="scroll"]') || document.scrollingElement || document.documentElement;
+            if (!scroller) return;
+            for (let i = 0; i < 10; i++) {
+              const prev = scroller.scrollTop;
+              scroller.scrollTop = 0;
+              await new Promise(r => setTimeout(r, 280));
+              if (scroller.scrollTop === prev && i >= 2) break;
+            }
+            const h = scroller.scrollHeight || 0;
+            for (let y = 0; y <= h; y += 850) {
+              scroller.scrollTop = y;
+              await new Promise(r => setTimeout(r, 120));
+            }
+          })()`,
+          true
+        )
+        .catch(() => {});
+      await delay(500);
+    }
+    return { win, wc, target };
+  }
+
+  async _extractThreadSnapshot(wc) {
+    return wc.executeJavaScript(
+      `(() => {
+        const isVisible = (el) => {
+          if (!el) return false;
+          const s = window.getComputedStyle(el);
+          if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+          const r = el.getBoundingClientRect();
+          return r.width > 0 && r.height > 0;
+        };
+        const title = (document.querySelector('.conversation-title, [data-test-id="conversation-title"]')?.innerText || document.title || '').replace(/\\s*-\\s*Google Gemini$/i, '').trim();
+        const planPillEl = document.querySelector('button.remy-plan-pill');
+        const planPill = planPillEl ? (planPillEl.innerText || '').replace(/\\s+/g, ' ').trim() : null;
+        const isComputerTask = Boolean(document.querySelector('button.computer-use-header-button, button.remy-plan-pill'));
+
+        const stopBtn = Array.from(document.querySelectorAll('button')).find(b =>
+          isVisible(b) && /ngừng tạo câu trả lời|ngừng trả lời|stop response|stop generating/i.test((b.getAttribute('aria-label') || b.innerText || '').trim())
+        );
+        const thinking = Array.from(document.querySelectorAll('model-response thinking-dots-animation, model-response .thinking-dots, mat-progress-bar')).find(isVisible);
+        const planRunning = Boolean(planPill && /đang|running|in progress|working|thinking|executing|planning/i.test(planPill));
+        const isGenerating = Boolean(stopBtn || thinking || planRunning);
+
+        const headerChips = Array.from(document.querySelectorAll('header button, button.computer-use-header-button, button.remy-plan-pill'))
+          .filter(isVisible)
+          .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
+          .filter(t => t.length > 0 && t.length < 60);
+
+        const extractNodeText = (root) => {
+          if (!root) return '';
+          const clone = root.cloneNode(true);
+          for (const rem of clone.querySelectorAll('button, mat-icon, gem-icon, .thoughts-header, .response-footer, .actions-container, [aria-hidden="true"]')) {
+            rem.remove();
+          }
+          return (clone.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+        };
+
+        const isRealGeneratedImage = (img) => {
+          if (!img || img.closest('gem-icon, mat-icon, .step-icon, .avatar, [class*="avatar"]')) return false;
+          const src = img.src || '';
+          if (!src || /gstatic\\.com\\/images\\/branding|productlogos|lh3\\.googleusercontent\\.com\\/a\\//i.test(src)) return false;
+          return (img.naturalWidth >= 180 && img.naturalHeight >= 120) || (img.width >= 180 && img.height >= 120);
+        };
+
+        const collectMedia = (root) => {
+          if (!root) return { videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0, images: 0, videos_count: 0 };
+          const videos = Array.from(root.querySelectorAll('video'))
+            .map((v, vi) => {
+              const src = v.src || v.querySelector('source')?.src || '';
+              return { index: vi, src, width: v.videoWidth || 0, height: v.videoHeight || 0 };
+            })
+            .filter(v => Boolean(v.src));
+          const imageUrls = Array.from(root.querySelectorAll('img'))
+            .filter(isRealGeneratedImage)
+            .map(i => ({ src: i.src, alt: (i.alt || '').trim().slice(0, 80), width: i.naturalWidth || i.width || 0, height: i.naturalHeight || i.height || 0 }));
+          const imgDlBtns = Array.from(root.querySelectorAll('button[data-test-id="download-button"], button[aria-label*="Tải hình ảnh" i], button[aria-label*="Download image" i], button[aria-label*="Download full size" i]')).length;
+          const vidDlBtns = Array.from(root.querySelectorAll('button[aria-label*="Tải video" i], button[aria-label*="Download video" i]')).length;
+          return {
+            videos,
+            image_urls: imageUrls,
+            image_download_buttons: imgDlBtns,
+            video_download_buttons: vidDlBtns,
+            images: Math.max(imageUrls.length, imgDlBtns),
+            videos_count: Math.max(videos.length, vidDlBtns),
+          };
+        };
+
+        const containers = Array.from(document.querySelectorAll('div.conversation-container'));
+        const turns = [];
+        if (containers.length > 0) {
+          containers.forEach((c, idx) => {
+            const turnNum = idx + 1;
+            const uq = c.querySelector('user-query');
+            const mr = c.querySelector('model-response');
+            if (uq) {
+              const uText = (uq.querySelector('.query-text, .query-text-line')?.innerText || extractNodeText(uq) || '').trim();
+              if (uText) turns.push({ turn: turnNum, role: 'user', text: uText, images: 0, videos_count: 0, videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0 });
+            }
+            if (mr) {
+              const body = mr.querySelector('message-content .markdown, .markdown, message-content') || mr;
+              const aText = extractNodeText(body);
+              const media = collectMedia(mr);
+              if (aText || media.images > 0 || media.videos_count > 0) {
+                turns.push({ turn: turnNum, role: 'assistant', text: aText, ...media });
+              }
+            }
+          });
+        } else {
+          const nodes = Array.from(document.querySelectorAll('user-query, model-response'));
+          nodes.forEach((n, idx) => {
+            const role = n.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant';
+            const body = role === 'assistant' ? (n.querySelector('message-content .markdown, .markdown, message-content') || n) : (n.querySelector('.query-text') || n);
+            const media = role === 'assistant' ? collectMedia(n) : { images: 0, videos_count: 0, videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0 };
+            turns.push({ turn: idx + 1, role, text: extractNodeText(body), ...media });
+          });
+        }
+
+        return {
+          title,
+          url: location.href,
+          is_computer_task: isComputerTask,
+          plan_pill: planPill,
+          is_generating: isGenerating,
+          is_complete: !isGenerating,
+          header_chips: [...new Set(headerChips)],
+          container_count: containers.length,
+          turn_count: turns.length,
+          turns,
+        };
+      })()`,
+      true
+    );
+  }
+
+  _buildThreadMarkdown(extracted) {
+    const mdParts = [
+      `# ${extracted.title || "Gemini Conversation"}\n`,
+      `- URL: ${extracted.url}`,
+      `- Mode: ${extracted.is_computer_task ? "Nhiệm vụ (Computer Task)" : "Chat"}`,
+      ...(extracted.plan_pill ? [`- Task Status: ${extracted.plan_pill}`] : []),
+      `- Turns: ${extracted.container_count || extracted.turn_count}`,
+      `- Complete: ${extracted.is_complete}\n`,
+    ];
+    for (const t of extracted.turns || []) {
+      const who = t.role === "user" ? "User" : "Gemini";
+      const meta = [];
+      if (t.videos_count) meta.push(`videos:${t.videos_count}`);
+      if (t.images) meta.push(`images:${t.images}`);
+      mdParts.push(`## Turn ${t.turn} — ${who}${meta.length ? ` (${meta.join("; ")})` : ""}\n\n${t.text || "(no text)"}\n`);
+    }
+    return mdParts.join("\n");
+  }
+
+  readConversation(chatUrlOrId, { tag = "" } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: true });
+      const extracted = await this._extractThreadSnapshot(wc);
+      const fullMarkdown = this._buildThreadMarkdown(extracted);
+      const lastAssistant = [...(extracted.turns || [])].reverse().find((t) => t.role === "assistant")?.text || "";
+
+      const cleanTag = String(tag || "").trim();
+      upsertSession({
+        provider: "gemini",
+        mode: extracted.is_computer_task ? "task" : "chat",
+        tag: cleanTag || undefined,
+        chat_url: extracted.url,
+        title: extracted.title || undefined,
+        status: extracted.is_complete ? "completed" : "running",
+      });
+
+      return {
+        ok: true,
+        provider: "gemini",
+        elapsed_ms: Date.now() - t0,
+        title: extracted.title,
+        chat_url: extracted.url,
+        conversation_id: extractConversationId(extracted.url),
+        tag: cleanTag || null,
+        is_computer_task: extracted.is_computer_task,
+        plan_pill: extracted.plan_pill,
+        status: extracted.is_complete ? "completed" : "running",
+        is_complete: extracted.is_complete,
+        header_chips: extracted.header_chips,
+        turn_count: extracted.container_count || extracted.turn_count,
+        full_markdown: fullMarkdown,
+        text: fullMarkdown,
+        last_assistant_text: lastAssistant,
+        turns: extracted.turns,
+      };
+    });
+  }
+
+  checkTask(chatUrlOrId, { tag = "" } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: true });
+      const extracted = await this._extractThreadSnapshot(wc);
+      const assistantTurns = (extracted.turns || []).filter((t) => t.role === "assistant");
+      const lastAsst = assistantTurns[assistantTurns.length - 1] || null;
+      const turnsWithMedia = assistantTurns
+        .filter((t) => t.videos_count > 0 || t.images > 0)
+        .map((t) => ({
+          turn: t.turn,
+          videos: t.videos_count,
+          images: t.images,
+          video_names: (t.videos || []).map((v) => {
+            try {
+              return new URL(v.src).searchParams.get("filename") || "video.mp4";
+            } catch {
+              return "video.mp4";
+            }
+          }),
+        }));
+
+      const cleanTag = String(tag || "").trim();
+      const status = extracted.is_generating ? "running" : "completed";
+      upsertSession({
+        provider: "gemini",
+        mode: extracted.is_computer_task ? "task" : "chat",
+        tag: cleanTag || undefined,
+        chat_url: extracted.url,
+        title: extracted.title || undefined,
+        status,
+      });
+
+      return {
+        ok: true,
+        provider: "gemini",
+        status,
+        is_computer_task: extracted.is_computer_task,
+        plan_pill: extracted.plan_pill,
+        is_generating: extracted.is_generating,
+        title: extracted.title,
+        chat_url: extracted.url,
+        conversation_id: extractConversationId(extracted.url),
+        tag: cleanTag || null,
+        turn_count: extracted.container_count || assistantTurns.length,
+        last_turn: lastAsst
+          ? {
+              turn: lastAsst.turn,
+              chars: (lastAsst.text || "").length,
+              videos: lastAsst.videos_count,
+              images: lastAsst.images,
+              preview: (lastAsst.text || "").slice(0, 400),
+            }
+          : null,
+        turns_with_media: turnsWithMedia,
+        elapsed_ms: Date.now() - t0,
+      };
+    });
+  }
+
+  pullTask(chatUrlOrId, { turn = "auto", output_dir = "", out_md = "", download_media = true, tag = "" } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: true });
+      const extracted = await this._extractThreadSnapshot(wc);
+      const convId = extractConversationId(extracted.url) || `task_${Date.now()}`;
+      const outDir = output_dir
+        ? path.resolve(output_dir)
+        : path.join(this.defaultOutDir || path.join(app.getPath("temp"), "ai-web-shell", "gemini"), `pull_${convId}`);
+      fs.mkdirSync(outDir, { recursive: true });
+
+      const assistantTurns = (extracted.turns || []).filter((t) => t.role === "assistant");
+      const lastAsst = assistantTurns[assistantTurns.length - 1] || null;
+      const fullMarkdown = this._buildThreadMarkdown(extracted);
+
+      // Save full thread & last response markdown cleanly
+      const fullMdPath = path.join(outDir, "full_thread.md");
+      fs.writeFileSync(fullMdPath, fullMarkdown, "utf-8");
+
+      const turnSpec = String(turn || "auto").trim().toLowerCase();
+      let selectedMdTurn = lastAsst;
+      if (/^\d+$/.test(turnSpec)) {
+        const n = Number(turnSpec);
+        selectedMdTurn = assistantTurns.find((t) => t.turn === n) || lastAsst;
+      }
+
+      const lastMdPath = path.join(outDir, "last_response.md");
+      const primaryText = selectedMdTurn ? selectedMdTurn.text || "" : "";
+      if (primaryText) fs.writeFileSync(lastMdPath, primaryText, "utf-8");
+
+      let extraOutMd = null;
+      if (out_md) {
+        extraOutMd = path.resolve(out_md);
+        fs.mkdirSync(path.dirname(extraOutMd), { recursive: true });
+        fs.writeFileSync(extraOutMd, turnSpec === "all" ? fullMarkdown : primaryText || fullMarkdown, "utf-8");
+      }
+
+      // Resolve which turn(s) to pull media from
+      let mediaTurnNums = [];
+      if (download_media) {
+        if (turnSpec === "all") {
+          mediaTurnNums = assistantTurns.filter((t) => t.videos_count > 0 || t.images > 0).map((t) => t.turn);
+        } else if (/^\d+$/.test(turnSpec)) {
+          mediaTurnNums = [Number(turnSpec)];
+        } else if (turnSpec === "last") {
+          if (lastAsst) mediaTurnNums = [lastAsst.turn];
+        } else {
+          // "auto": prefer last turn if it has media, otherwise latest turn containing media!
+          const latestMediaTurn = [...assistantTurns].reverse().find((t) => t.videos_count > 0 || t.images > 0);
+          if (latestMediaTurn) mediaTurnNums = [latestMediaTurn.turn];
+        }
+      }
+
+      const downloadedFiles = [];
+      const seenNames = new Set();
+      const uniquePath = (baseName) => {
+        const safe = String(baseName || "artifact.bin").replace(/[<>:"/\\|?*\x00-\x1f]/g, "_").trim() || "artifact.bin";
+        const ext = path.extname(safe);
+        const stem = ext ? safe.slice(0, -ext.length) : safe;
+        let candidate = safe;
+        let k = 2;
+        while (seenNames.has(candidate.toLowerCase())) {
+          candidate = `${stem}_${k++}${ext}`;
+        }
+        seenNames.add(candidate.toLowerCase());
+        return path.join(outDir, candidate);
+      };
+
+      for (const turnNum of mediaTurnNums) {
+        const tObj = assistantTurns.find((t) => t.turn === turnNum);
+        if (!tObj) continue;
+
+        // 1) Download videos (prefer direct authenticated session.fetch preserving original filename!)
+        const videos = tObj.videos || [];
+        for (let vi = 0; vi < videos.length; vi++) {
+          const v = videos[vi];
+          let fname = `turn${turnNum}_video_${vi + 1}.mp4`;
+          try {
+            const u = new URL(v.src);
+            const qName = u.searchParams.get("filename");
+            if (qName) fname = qName;
+          } catch {}
+          const dest = uniquePath(fname);
+          try {
+            const saved = await this.saveMediaUrl(wc, v.src, dest);
+            downloadedFiles.push({ turn: turnNum, kind: "video", ...saved });
+          } catch (err) {
+            // Fallback: trigger video download button via Electron will-download
+            const dl = await this.triggerDownload(
+              wc,
+              outDir,
+              `(() => {
+                const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+                const btns = c ? Array.from(c.querySelectorAll('model-response button[aria-label*="Tải video" i], model-response button[aria-label*="Download video" i]')) : [];
+                const b = btns[${vi}];
+                if (!b) return false;
+                b.scrollIntoView({ block: 'center' });
+                b.click();
+                return true;
+              })()`,
+              45000
+            ).catch(() => null);
+            if (dl) downloadedFiles.push({ turn: turnNum, kind: "video", ...dl });
+            else downloadedFiles.push({ turn: turnNum, kind: "video", error: err instanceof Error ? err.message : String(err) });
+          }
+        }
+
+        // 2) Download generated images via official download buttons (full resolution + real filename!)
+        const imgBtnCount = Number(tObj.image_download_buttons || 0);
+        let downloadedImgCount = 0;
+        for (let bi = 0; bi < imgBtnCount; bi++) {
+          const dl = await this.triggerDownload(
+            wc,
+            outDir,
+            `(() => {
+              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+              const btns = c ? Array.from(c.querySelectorAll('model-response button[data-test-id="download-button"], model-response button[aria-label*="Tải hình ảnh" i], model-response button[aria-label*="Download image" i], model-response button[aria-label*="Download full size" i]')) : [];
+              const b = btns[${bi}];
+              if (!b) return false;
+              b.scrollIntoView({ block: 'center' });
+              b.click();
+              return true;
+            })()`,
+            30000
+          ).catch(() => null);
+          if (dl && dl.file_path) {
+            downloadedImgCount++;
+            downloadedFiles.push({ turn: turnNum, kind: "image", ...dl });
+            await delay(300);
+          }
+        }
+
+        // Fallback if no download buttons worked: save real non-icon <img> URLs directly
+        if (downloadedImgCount === 0 && Array.isArray(tObj.image_urls) && tObj.image_urls.length > 0) {
+          for (let ii = 0; ii < tObj.image_urls.length; ii++) {
+            const img = tObj.image_urls[ii];
+            const dest = uniquePath(`turn${turnNum}_image_${ii + 1}.png`);
+            try {
+              const saved = await this.saveMediaUrl(wc, img.src, dest);
+              downloadedFiles.push({ turn: turnNum, kind: "image", ...saved });
+            } catch {}
+          }
+        }
+      }
+
+      const cleanTag = String(tag || "").trim();
+      const status = extracted.is_generating ? "running" : "completed";
+      upsertSession({
+        provider: "gemini",
+        mode: extracted.is_computer_task ? "task" : "chat",
+        tag: cleanTag || undefined,
+        chat_url: extracted.url,
+        title: extracted.title || undefined,
+        status,
+        file_path: downloadedFiles.find((f) => f.file_path)?.file_path || lastMdPath,
+      });
+
+      const manifest = {
+        ok: true,
+        provider: "gemini",
+        status,
+        is_computer_task: extracted.is_computer_task,
+        plan_pill: extracted.plan_pill,
+        title: extracted.title,
+        chat_url: extracted.url,
+        conversation_id: convId,
+        tag: cleanTag || null,
+        turn_count: extracted.container_count || assistantTurns.length,
+        pulled_media_turns: mediaTurnNums,
+        out_dir: outDir,
+        last_response_md: primaryText ? lastMdPath : null,
+        full_thread_md: fullMdPath,
+        saved_md_path: extraOutMd || (primaryText ? lastMdPath : fullMdPath),
+        downloaded_files: downloadedFiles,
+        elapsed_ms: Date.now() - t0,
+      };
+      const manifestPath = path.join(outDir, "pull_manifest.json");
+      fs.writeFileSync(manifestPath, JSON.stringify(manifest, null, 2), "utf-8");
+      return { ...manifest, manifest_path: manifestPath };
     });
   }
 

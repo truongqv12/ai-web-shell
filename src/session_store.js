@@ -41,15 +41,29 @@ function upsertSession(entry, storePath = getDefaultStorePath()) {
   const list = loadSessions(storePath);
   const now = new Date().toISOString();
   const convId = entry.conversation_id || extractConversationId(entry.chat_url || "");
+  const cleanTag = typeof entry.tag === "string" ? entry.tag.trim() : "";
+
+  // If a tag is being assigned to a conversation, clear the same tag from older different threads
+  if (cleanTag) {
+    const tagLow = cleanTag.toLowerCase();
+    for (const item of list) {
+      if (item.tag && item.tag.toLowerCase() === tagLow) {
+        const sameConv = (convId && item.conversation_id === convId) || (entry.job_id && item.job_id === entry.job_id);
+        if (!sameConv) delete item.tag;
+      }
+    }
+  }
+
   const idx = list.findIndex(
     (x) =>
       (entry.job_id && x.job_id === entry.job_id) ||
-      (entry.chat_url && entry.chat_url.includes("/c/") && x.chat_url === entry.chat_url) ||
+      (entry.chat_url && (entry.chat_url.includes("/c/") || entry.chat_url.includes("/app/")) && x.chat_url === entry.chat_url) ||
       (convId && x.conversation_id && x.conversation_id === convId)
   );
   const merged = {
     ...(idx >= 0 ? list[idx] : { created_at: now }),
     ...Object.fromEntries(Object.entries(entry).filter(([, v]) => v !== undefined && v !== "")),
+    ...(cleanTag ? { tag: cleanTag } : {}),
     ...(convId ? { conversation_id: convId } : {}),
     updated_at: now,
   };
@@ -63,8 +77,10 @@ function findSession(query, storePath = getDefaultStorePath()) {
   const q = String(query || "").trim();
   if (!q) return null;
   const list = loadSessions(storePath);
+  const qLow = q.toLowerCase();
   const convId = extractConversationId(q);
   return (
+    list.find((x) => x.tag && x.tag.toLowerCase() === qLow) ||
     list.find((x) => x.job_id === q) ||
     list.find((x) => x.chat_url === q) ||
     (convId ? list.find((x) => x.conversation_id === convId) : null) ||

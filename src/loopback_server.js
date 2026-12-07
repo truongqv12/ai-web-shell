@@ -223,9 +223,28 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
         }
       }
 
-      // ChatGPT Projects & Hybrid Read routes
+      if (subPath === "/read" && typeof mgr.readConversation === "function") {
+        return sendJson(res, 200, await mgr.readConversation(body.chat_url || body.id || "", { tag: body.tag || "" }));
+      }
+      if (subPath === "/check" && typeof mgr.checkTask === "function") {
+        return sendJson(res, 200, await mgr.checkTask(body.chat_url || body.id || "", { tag: body.tag || "" }));
+      }
+      if (subPath === "/pull" && typeof mgr.pullTask === "function") {
+        return sendJson(
+          res,
+          200,
+          await mgr.pullTask(body.chat_url || body.id || "", {
+            turn: body.turn || "auto",
+            output_dir: body.output_dir || "",
+            out_md: body.out_md || "",
+            download_media: body.download_media !== false,
+            tag: body.tag || "",
+          })
+        );
+      }
+
+      // ChatGPT Projects routes
       if (providerName === "chatgpt") {
-        if (subPath === "/read") return sendJson(res, 200, await mgr.readConversation(body.chat_url || body.id || ""));
         if (subPath === "/project/create") return sendJson(res, 200, await mgr.createProject(body.name));
         if (subPath === "/project/chats") return sendJson(res, 200, await mgr.listProjectChats(body.project));
         if (subPath === "/project/instructions") {

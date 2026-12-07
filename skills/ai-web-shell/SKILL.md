@@ -100,6 +100,10 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 | --- | --- |
 | Status | `& $AI gemini status --start` |
 | **List recent chats** | `& $AI gemini chats --limit 15` |
+| **Read full conversation as Markdown** | `& $AI gemini read "<tag\|url>" --out-md thread.md` |
+| **Async Task / Computer Chat (`Nhiệm vụ` / `Máy tính`)** | `& $AI gemini submit --mode task --tag ep07 --prompt-file task.txt` *(or follow up: `--chat-url ep07 "Duyệt, chạy Giai đoạn 2"`)* |
+| **Check Task status (non-blocking, instant)** | `& $AI gemini check ep07` *(returns `status: running\|completed`, `plan_pill`, `turns_with_media`)* |
+| **Pull Task outputs (Markdown + `.mp4` + images)** | `& $AI gemini pull ep07 --out .\ep07` *(auto-saves `last_response.md`, `full_thread.md`, `pull_manifest.json` + downloads `.mp4` & images; `--turn auto\|last\|all\|<N>`)* |
 | Chat / coding / advisory | `& $AI gemini run --model carbon --effort medium --prompt-file prompt.txt` |
 | Same-session follow-up | `& $AI gemini run --chat-url "<url>" --effort low "Follow-up"` |
 | Image (0–10 ref files) | `& $AI gemini run --mode image --file ref1.jpg --file ref2.png --out .\out "Prompt"` |
@@ -108,7 +112,11 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 | Deep Research (async — recommended) | `& $AI gemini submit --mode deep_research --prompt-file topic.txt`<br>`& $AI gemini collect --mode deep_research --chat-url "<url>" --timeout 600` |
 | Import cookies (`.txt` or `.json`) | `& $AI gemini import-cookies "accounts_cookies.txt" "gemini_cookies.txt"` |
 
-- **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**)
+- **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**) *(auto-skipped on `--mode task` / `--mode computer` and existing Computer Task threads)*
+- **Async Task Workflow ("Chat Nhiệm Vụ" — Fire & Forget → Check Later → Pull)**:
+  1. Submit without blocking: `& $AI gemini submit --mode task --tag ep07 --prompt-file brief.txt` (or continue an existing task thread by tag: `& $AI gemini submit --chat-url ep07 "Đã duyệt, chạy Giai đoạn 2"`).
+  2. Check later anytime (non-blocking): `& $AI gemini check ep07` → inspect `status` (`running` / `completed`), `plan_pill` (`Hoàn tất`), `last_turn.preview`, and `turns_with_media`.
+  3. Pull all outputs when ready: `& $AI gemini pull ep07 --out .\ep07` → downloads Markdown + every generated `.mp4` video (preserving original filename) and image into `.\ep07`.
 - **Effort**: `high` / `max` (*Cao*, **default max for chat/deep_research**) | `medium` (*Trung bình*) | `low` (*Thấp*)
 - **Timing**: Video ~2–5 min (`--timeout 420`, auto-accepts *"Lời nhắc về việc tạo video"*); Deep Research ~10–35 min on `4 Carbon` (use `submit` → `collect`).
 

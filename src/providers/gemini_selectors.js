@@ -30,11 +30,15 @@ const EFFORT_MENU_LABELS = ["cấp độ tư duy", "thinking level", "reasoning 
 
 const TOOL_SPECS = Object.freeze({
   chat: null,
+  task: null,
+  computer: null,
   image: { labels: ["Tạo hình ảnh", "Create image"], submenu: false },
   video: { labels: ["Tạo video", "Create video"], submenu: false },
   music: { labels: ["Tạo nhạc", "Create music"], submenu: false },
   deep_research: { labels: ["Deep Research"], submenu: true },
 });
+
+const TASK_TAB_LABELS = ["Nhiệm vụ", "Tasks", "Task"];
 
 const CONSENT_BUTTON_TEXTS = ["Đồng ý", "Dùng thử", "Agree", "Try it"];
 const START_RESEARCH_TEXTS = ["Bắt đầu nghiên cứu", "Start research"];
@@ -45,6 +49,7 @@ module.exports = {
   EFFORT_LABELS,
   EFFORT_MENU_LABELS,
   TOOL_SPECS,
+  TASK_TAB_LABELS,
   CONSENT_BUTTON_TEXTS,
   START_RESEARCH_TEXTS,
 };

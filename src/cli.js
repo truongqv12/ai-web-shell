@@ -138,6 +138,9 @@ function parseArgs(argv) {
     else if (a === "--allow-api-key") opts.allowApiKey = true;
     else if (a === "--speaker1-voice") opts.speaker1Voice = argv[++i];
     else if (a === "--speaker2-voice") opts.speaker2Voice = argv[++i];
+    else if (a === "--tag") opts.tag = argv[++i];
+    else if (a === "--turn") opts.turn = argv[++i];
+    else if (a === "--no-media") opts.noMedia = true;
     else if (a === "--include") opts.include.push(argv[++i]);
     else if (a === "--ignore") opts.ignore.push(argv[++i]);
     else if (a === "--packer") opts.packer = argv[++i];
@@ -168,7 +171,9 @@ function parseArgs(argv) {
 function maybeWriteOutMd(result, outMdPath) {
   if (!outMdPath || !result) return result;
   let md = "";
-  if (typeof result.last_assistant_text === "string" && result.last_assistant_text.trim()) {
+  if (typeof result.full_markdown === "string" && result.full_markdown.trim()) {
+    md = result.full_markdown;
+  } else if (typeof result.last_assistant_text === "string" && result.last_assistant_text.trim()) {
     md = result.last_assistant_text;
   } else if (typeof result.text === "string" && result.text.trim()) {
     md = result.text;
@@ -206,8 +211,16 @@ function resolvePrompt(positional, opts) {
   return positional.join(" ").trim();
 }
 
+function resolveChatTarget(rawTarget) {
+  const q = String(rawTarget || "").trim();
+  if (!q) return "";
+  if (/^https?:\/\//i.test(q)) return q;
+  const rec = findSession(q);
+  return (rec && rec.chat_url) || q;
+}
+
 function maybeAutoAttachLongPrompt(prompt, files, { mode = "chat", inlinePrompt = false } = {}) {
-  const isTextMode = mode === "chat" || mode === "search" || mode === "deep_research";
+  const isTextMode = mode === "chat" || mode === "search" || mode === "deep_research" || mode === "task" || mode === "computer";
   if (!prompt || !isTextMode || inlinePrompt) {
     return { prompt, files, autoAttachMeta: null };
   }
@@ -275,8 +288,11 @@ Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
   status [--start]                                 Check provider login, durability & window state
   warm                                             Pre-warm provider page hidden in tray
   run [prompt] [options]                           Submit + wait + return text or downloaded file path
-  submit [prompt] [options]                        Async submit only (returns job_id + chat_url)
+  submit [prompt] [options]                        Async submit only (returns job_id + chat_url; supports --tag)
   collect [options]                                Collect async job_id / chat_url
+  read <tag|chat_url|id> [--out-md file.md]        Read full conversation as Markdown (Gemini & ChatGPT)
+  check <tag|chat_url|id> [--tag name]             (Gemini) Fast non-blocking status check for async Task / Computer chats
+  pull <tag|chat_url|id> [--out dir] [--turn ...]  (Gemini) Pull Markdown + auto-download generated .mp4 videos & images
   import-cookies <file1> [file2 ...]               Import Netscape .txt or Cookie-Editor .json cookies
   show | hide | jobs | purge [--http-cache] [--evict] | recycle [--recreate]
 
@@ -290,7 +306,10 @@ ChatGPT-Only Project & Hybrid Read Commands (ai-cli chatgpt ...):
   project-add-files --project "<name|url>" -f <f>  Upload files (or --pack <dir>) into Project Sources (?tab=sources)
 
 Common Options for run / submit:
-  --mode, -m <mode>         Gemini: chat|image|video|music|deep_research | ChatGPT: chat|image|search|deep_research
+  --mode, -m <mode>         Gemini: chat|task|computer|image|video|music|deep_research | ChatGPT: chat|image|search|deep_research
+  --tag <name>              Assign/lookup short session tag in sessions.json (e.g. --tag ep06)
+  --turn <auto|last|all|N>  (Gemini pull) Which turn(s) to download media from (default: auto = latest turn with media)
+  --no-media                (Gemini pull) Pull Markdown only without downloading videos/images
   --model <model>           Gemini: auto|hydrogen|neon|carbon            | ChatGPT: gpt-6.2|gpt-6|gpt-5.6-sol
   --effort, -e <level>      Gemini: low|medium|high|max                  | ChatGPT: instant|medium|high|max
   --project, -P <name|url>  (ChatGPT) Start chat inside a specific Project
@@ -331,10 +350,10 @@ function resolveDefaultModelAndEffort(provider, mode) {
       effort: process.env.GEMINI_IMAGE_EFFORT ?? "",
     };
   }
-  if (mode === "video" || mode === "music") {
+  if (mode === "video" || mode === "music" || mode === "task" || mode === "computer") {
     return {
-      model: process.env.GEMINI_MEDIA_MODEL ?? "",
-      effort: process.env.GEMINI_MEDIA_EFFORT ?? "",
+      model: mode === "task" || mode === "computer" ? "" : (process.env.GEMINI_MEDIA_MODEL ?? ""),
+      effort: mode === "task" || mode === "computer" ? "" : (process.env.GEMINI_MEDIA_EFFORT ?? ""),
     };
   }
   return {
@@ -402,12 +421,41 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       return httpJson("GET", `${api}/chats${q}`, null, 30000);
     }
     case "read": {
-      if (provider !== "chatgpt") throw new Error("Hybrid conversation read is supported on 'chatgpt' provider");
-      const target = opts.chatUrl || positional[0] || "";
-      if (!target) throw new Error("Usage: ai-cli chatgpt read <chat_url|uuid> [--out-md file.md]");
+      if (provider !== "chatgpt" && provider !== "gemini") throw new Error("Conversation read is supported on 'chatgpt' and 'gemini' providers");
+      const rawTarget = opts.chatUrl || positional[0] || "";
+      if (!rawTarget) throw new Error(`Usage: ai-cli ${provider} read <tag|chat_url|id> [--tag <name>] [--out-md file.md]`);
+      const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      const res = await httpJson("POST", `${api}/read`, { chat_url: target }, 25000);
+      const res = await httpJson("POST", `${api}/read`, { chat_url: target, tag: opts.tag || "" }, 60000);
       return maybeWriteOutMd(res, opts.outMd);
+    }
+    case "check": {
+      if (provider !== "gemini") throw new Error("Async task check is currently supported on 'gemini' provider");
+      const rawTarget = opts.chatUrl || positional[0] || "";
+      if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>]");
+      const target = resolveChatTarget(rawTarget);
+      await ensureShellRunning(true);
+      return httpJson("POST", `${api}/check`, { chat_url: target, tag: opts.tag || "" }, 45000);
+    }
+    case "pull": {
+      if (provider !== "gemini") throw new Error("Async task artifact pull is currently supported on 'gemini' provider");
+      const rawTarget = opts.chatUrl || positional[0] || "";
+      if (!rawTarget) throw new Error("Usage: ai-cli gemini pull <tag|chat_url|id> [--turn auto|last|all|<N>] [--out <dir>] [--out-md file.md] [--no-media] [--tag <name>]");
+      const target = resolveChatTarget(rawTarget);
+      await ensureShellRunning(true);
+      return httpJson(
+        "POST",
+        `${api}/pull`,
+        {
+          chat_url: target,
+          turn: opts.turn || "auto",
+          output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
+          out_md: opts.outMd ? path.resolve(opts.outMd) : "",
+          download_media: !opts.noMedia,
+          tag: opts.tag || "",
+        },
+        180000
+      );
     }
     case "project-create": {
       if (provider !== "chatgpt") throw new Error("Projects are supported on 'chatgpt' provider");
@@ -464,9 +512,10 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           model: opts.model !== undefined ? opts.model : defs.model,
           effort: opts.effort !== undefined ? opts.effort : defs.effort,
           project: opts.project || "",
-          chat_url: opts.chatUrl || "",
+          chat_url: resolveChatTarget(opts.chatUrl || ""),
           continue_chat: Boolean(opts.continueChat),
           dry_run: Boolean(opts.dryRun),
+          tag: opts.tag || "",
         },
         120000
       );
@@ -513,11 +562,12 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           model: opts.model !== undefined ? opts.model : defs.model,
           effort: opts.effort !== undefined ? opts.effort : defs.effort,
           project: opts.project || "",
-          chat_url: opts.chatUrl || "",
+          chat_url: resolveChatTarget(opts.chatUrl || ""),
           continue_chat: Boolean(opts.continueChat),
           output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
           timeout_sec: tSec,
           dry_run: Boolean(opts.dryRun),
+          tag: opts.tag || "",
         },
         (tSec + 180) * 1000
       );

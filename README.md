@@ -13,7 +13,7 @@ Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **
 - **Async Session Store (`sessions` & `fetch` & `--out-md`)**: Every `submit`/`run` persists `{ job_id, chat_url, conversation_id, status }` to `%APPDATA%\ai-web-shell\sessions.json` and returns structured `timed_out: true` JSON with `chat_url` instead of losing long jobs.
 - **Full Media & Research**: Multi-ref images (up to 10 files on Gemini), Veo video + `.mp4+.jpg` motion transfer, Lyria music, Gemini & ChatGPT Deep Research (including nested `skybridge` iframe extraction).
 - **Gemini Async Task / Computer Chat (`--mode task` / `check` / `pull` / `read` / `--tag`)**:
-  - Fire-and-forget async workflow for Gemini's **`Nhiệm vụ` / `Máy tính`** cloud agent threads: submit with `--mode task --tag ep07`, check status non-blockingly anytime with `ai-cli gemini check ep07`, and pull Markdown + generated `.mp4` videos & images in one command via `ai-cli gemini pull ep07 --out .\ep07`.
+  - Fire-and-forget async workflow for Gemini's **`Nhiệm vụ` / `Máy tính`** cloud agent threads: submit with `--mode task --tag ep07`, check status non-blockingly anytime with `ai-cli gemini check ep07`, and pull Markdown + generated `.mp4` videos, images & `.zip`/file attachments in one command via `ai-cli gemini pull ep07 --out .\ep07`.
 - **Unified $0 Multi-Engine TTS (`ai-cli tts`)**:
   - **`aistudio`** (*default*, Google AI Studio **`Gemini 3.8 Flash TTS`**): **70 free multilingual voices** (`Arlo..Zuri` + `Achernar..Zubenelgenubi` — French, Japanese, Vietnamese, English, etc.), per-line Style/Emotion prompts, `<sigh>`/`<chuckle>`/`<gasp>`/`<laugh>`, 2-speaker dialog, lossless `.wav`, strict `No API key selected` (`$0`) billing guard *(extended 2,000+ language-filtered voices & Voice Design supported when Paid API Key is opted in via `--allow-api-key`)*.
   - **`chatgpt`**: **9 Neural voices** (`maple`, `glimmer`/Sol, `juniper`, `cove`, `ember`, `orbit`/Spruce, `breeze`, `fathom`/Arbor, `vale`) via `/backend-api/synthesize` (0 LLM turns on existing `--chat-url` or raw `--text`).
@@ -31,7 +31,7 @@ irm https://raw.githubusercontent.com/truongqv12/ai-web-shell/main/install.ps1 |
 Automatically downloads the latest `AIWebShell-Portable-*-win-x64.zip` from GitHub Releases into `%LOCALAPPDATA%\AIWebShell`, sets `AI_CLI` & `PATH`, and installs/links the **`ai-web-shell`** skill to **Antigravity (`.gemini`), Claude Code (`.claude`), Codex (`.codex`), Cursor (`.cursor`), and `.agents`**.
 
 ### Option 2: Manual Portable ZIP Download
-1. Download `AIWebShell-Portable-v1.2.0-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
+1. Download `AIWebShell-Portable-v1.2.1-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
 2. Extract anywhere (e.g. `C:\Tools\AIWebShell`).
 3. Double-click **`INSTALL.cmd`** (or run `powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1`).
 4. Launch **`START_AI_SHELL.cmd`** once to sign in or import cookies for Gemini and/or ChatGPT.
@@ -58,7 +58,7 @@ npm run build:release
 ```
 Outputs:
 - `dist\AIWebShell-Portable\`
-- `dist\AIWebShell-Portable-v1.2.0-win-x64.zip`
+- `dist\AIWebShell-Portable-v1.2.1-win-x64.zip`
 
 ## Security & Session Privacy
 - Cookies, Chromium profiles, `loopback.token`, and `sessions.json` are stored exclusively in `%APPDATA%\ai-web-shell\` (encrypted by Windows DPAPI per user/machine) and are never included in Git or release archives.

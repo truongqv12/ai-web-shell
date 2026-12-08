@@ -454,7 +454,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           download_media: !opts.noMedia,
           tag: opts.tag || "",
         },
-        180000
+        300000
       );
     }
     case "project-create": {

@@ -363,10 +363,18 @@ class WorkerManager {
     } catch {}
 
     ses.on("will-download", (_event, item, webContents) => {
-      const waiter = this.downloadWaiters.get(webContents.id);
+      let waiterKey = webContents.id;
+      let waiter = this.downloadWaiters.get(waiterKey);
+      if (!waiter && this.downloadWaiters.size === 1) {
+        const first = this.downloadWaiters.entries().next().value;
+        if (first) {
+          waiterKey = first[0];
+          waiter = first[1];
+        }
+      }
       if (!waiter) return;
 
-      this.downloadWaiters.delete(webContents.id);
+      this.downloadWaiters.delete(waiterKey);
       try {
         fs.mkdirSync(waiter.outDir, { recursive: true });
         const filename = item.getFilename() || `gemini_asset_${Date.now()}.bin`;
@@ -459,6 +467,13 @@ class WorkerManager {
     });
 
     wc.setWindowOpenHandler(({ url }) => {
+      // Intercept Google file/video/zip downloads triggered via window.open so will-download fires on main webContents!
+      if (/contribution\.usercontent\.google\.com\/download|googleusercontent\.com\/.*download/i.test(url)) {
+        try {
+          wc.downloadURL(url);
+        } catch {}
+        return { action: "deny" };
+      }
       if (isTrustedAuthUrl(url)) {
         return {
           action: "allow",
@@ -1982,6 +1997,8 @@ class WorkerManager {
     if (mediaUrl.startsWith("https://") || mediaUrl.startsWith("http://")) {
       const resp = await webContents.session.fetch(mediaUrl);
       if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching media URL`);
+      const ct = String(resp.headers.get("content-type") || "").toLowerCase();
+      if (ct.includes("text/html")) throw new Error(`Unexpected HTML response (${ct}) fetching media URL`);
       if (resp.body) {
         // Stream directly to disk to avoid Node heap spikes on large videos
         await pipeline(Readable.fromWeb(resp.body), fs.createWriteStream(destPath));
@@ -2745,19 +2762,22 @@ class WorkerManager {
             for (let i = 0; i < 10; i++) {
               const prev = scroller.scrollTop;
               scroller.scrollTop = 0;
-              await new Promise(r => setTimeout(r, 280));
+              await new Promise(r => setTimeout(r, 250));
               if (scroller.scrollTop === prev && i >= 2) break;
             }
-            const h = scroller.scrollHeight || 0;
-            for (let y = 0; y <= h; y += 850) {
-              scroller.scrollTop = y;
-              await new Promise(r => setTimeout(r, 120));
+            // Dynamically step all the way to the true bottom even as lazy turns expand scrollHeight
+            for (let step = 0; step < 60; step++) {
+              const maxScroll = Math.max(0, (scroller.scrollHeight || 0) - (scroller.clientHeight || 0));
+              if (scroller.scrollTop >= maxScroll - 10) break;
+              scroller.scrollTop = Math.min(maxScroll, scroller.scrollTop + 700);
+              await new Promise(r => setTimeout(r, 150));
             }
+            scroller.scrollTop = scroller.scrollHeight || 0;
           })()`,
           true
         )
         .catch(() => {});
-      await delay(500);
+      await delay(1400);
     }
     return { win, wc, target };
   }
@@ -2806,10 +2826,10 @@ class WorkerManager {
         };
 
         const collectMedia = (root) => {
-          if (!root) return { videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0, images: 0, videos_count: 0 };
+          if (!root) return { videos: [], image_urls: [], attachments: [], image_download_buttons: 0, video_download_buttons: 0, images: 0, videos_count: 0, files_count: 0 };
           const videos = Array.from(root.querySelectorAll('video'))
             .map((v, vi) => {
-              const src = v.src || v.querySelector('source')?.src || '';
+              const src = v.src || v.currentSrc || v.querySelector('source')?.src || '';
               return { index: vi, src, width: v.videoWidth || 0, height: v.videoHeight || 0 };
             })
             .filter(v => Boolean(v.src));
@@ -2818,13 +2838,39 @@ class WorkerManager {
             .map(i => ({ src: i.src, alt: (i.alt || '').trim().slice(0, 80), width: i.naturalWidth || i.width || 0, height: i.naturalHeight || i.height || 0 }));
           const imgDlBtns = Array.from(root.querySelectorAll('button[data-test-id="download-button"], button[aria-label*="Tải hình ảnh" i], button[aria-label*="Download image" i], button[aria-label*="Download full size" i]')).length;
           const vidDlBtns = Array.from(root.querySelectorAll('button[aria-label*="Tải video" i], button[aria-label*="Download video" i]')).length;
+
+          // Capture general downloadable file attachments (.zip, .mp4, .pdf, .wav, .json, etc. inside .attachment-container or "Tải <name> xuống" / "Download <name>")
+          const isAttachmentDownloadBtn = (btn) => {
+            const aria = (btn.getAttribute('aria-label') || '').trim();
+            if (!aria) return false;
+            if (/tải mã xuống|download code|tải hình ảnh|download image|download full size|tải video|download video/i.test(aria)) return false;
+            return /^tải\\s+.+\\s+xuống$/i.test(aria) || /^download\\s+.+$/i.test(aria);
+          };
+          const attachments = Array.from(root.querySelectorAll('button'))
+            .filter(isAttachmentDownloadBtn)
+            .map((btn, idx) => {
+              const aria = (btn.getAttribute('aria-label') || '').trim();
+              const container = btn.closest('.attachment-container, [class*="attachment"], [class*="file"]') || btn.parentElement;
+              const nameEl = container?.querySelector('.file-name-lr, [class*="file-name"]');
+              const typeEl = container?.querySelector('.file-type-lr, [class*="file-type"]');
+              const fallbackName = aria.replace(/^tải\\s+/i, '').replace(/\\s+xuống$/i, '').replace(/^download\\s+/i, '').trim();
+              return {
+                index: idx,
+                aria,
+                name: (nameEl?.innerText || fallbackName || ('attachment_' + (idx + 1))).trim(),
+                file_type: (typeEl?.innerText || '').trim().toUpperCase() || null,
+              };
+            });
+
           return {
             videos,
             image_urls: imageUrls,
+            attachments,
             image_download_buttons: imgDlBtns,
             video_download_buttons: vidDlBtns,
             images: Math.max(imageUrls.length, imgDlBtns),
             videos_count: Math.max(videos.length, vidDlBtns),
+            files_count: attachments.length,
           };
         };
 
@@ -2837,13 +2883,13 @@ class WorkerManager {
             const mr = c.querySelector('model-response');
             if (uq) {
               const uText = (uq.querySelector('.query-text, .query-text-line')?.innerText || extractNodeText(uq) || '').trim();
-              if (uText) turns.push({ turn: turnNum, role: 'user', text: uText, images: 0, videos_count: 0, videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0 });
+              if (uText) turns.push({ turn: turnNum, role: 'user', text: uText, images: 0, videos_count: 0, files_count: 0, videos: [], image_urls: [], attachments: [], image_download_buttons: 0, video_download_buttons: 0 });
             }
             if (mr) {
               const body = mr.querySelector('message-content .markdown, .markdown, message-content') || mr;
               const aText = extractNodeText(body);
               const media = collectMedia(mr);
-              if (aText || media.images > 0 || media.videos_count > 0) {
+              if (aText || media.images > 0 || media.videos_count > 0 || media.files_count > 0) {
                 turns.push({ turn: turnNum, role: 'assistant', text: aText, ...media });
               }
             }
@@ -2853,7 +2899,7 @@ class WorkerManager {
           nodes.forEach((n, idx) => {
             const role = n.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant';
             const body = role === 'assistant' ? (n.querySelector('message-content .markdown, .markdown, message-content') || n) : (n.querySelector('.query-text') || n);
-            const media = role === 'assistant' ? collectMedia(n) : { images: 0, videos_count: 0, videos: [], image_urls: [], image_download_buttons: 0, video_download_buttons: 0 };
+            const media = role === 'assistant' ? collectMedia(n) : { images: 0, videos_count: 0, files_count: 0, videos: [], image_urls: [], attachments: [], image_download_buttons: 0, video_download_buttons: 0 };
             turns.push({ turn: idx + 1, role, text: extractNodeText(body), ...media });
           });
         }
@@ -2942,11 +2988,12 @@ class WorkerManager {
       const assistantTurns = (extracted.turns || []).filter((t) => t.role === "assistant");
       const lastAsst = assistantTurns[assistantTurns.length - 1] || null;
       const turnsWithMedia = assistantTurns
-        .filter((t) => t.videos_count > 0 || t.images > 0)
+        .filter((t) => t.videos_count > 0 || t.images > 0 || t.files_count > 0)
         .map((t) => ({
           turn: t.turn,
           videos: t.videos_count,
           images: t.images,
+          files: t.files_count || 0,
           video_names: (t.videos || []).map((v) => {
             try {
               return new URL(v.src).searchParams.get("filename") || "video.mp4";
@@ -2954,6 +3001,7 @@ class WorkerManager {
               return "video.mp4";
             }
           }),
+          file_names: (t.attachments || []).map((a) => (a.file_type ? `${a.name} (${a.file_type})` : a.name)),
         }));
 
       const cleanTag = String(tag || "").trim();
@@ -2985,6 +3033,8 @@ class WorkerManager {
               chars: (lastAsst.text || "").length,
               videos: lastAsst.videos_count,
               images: lastAsst.images,
+              files: lastAsst.files_count || 0,
+              file_names: (lastAsst.attachments || []).map((a) => (a.file_type ? `${a.name} (${a.file_type})` : a.name)),
               preview: (lastAsst.text || "").slice(0, 400),
             }
           : null,
@@ -3031,18 +3081,19 @@ class WorkerManager {
         fs.writeFileSync(extraOutMd, turnSpec === "all" ? fullMarkdown : primaryText || fullMarkdown, "utf-8");
       }
 
-      // Resolve which turn(s) to pull media from
+      // Resolve which turn(s) to pull media/files from
+      const hasPullableArtifacts = (t) => t.videos_count > 0 || t.images > 0 || (t.files_count || 0) > 0;
       let mediaTurnNums = [];
       if (download_media) {
         if (turnSpec === "all") {
-          mediaTurnNums = assistantTurns.filter((t) => t.videos_count > 0 || t.images > 0).map((t) => t.turn);
+          mediaTurnNums = assistantTurns.filter(hasPullableArtifacts).map((t) => t.turn);
         } else if (/^\d+$/.test(turnSpec)) {
           mediaTurnNums = [Number(turnSpec)];
         } else if (turnSpec === "last") {
           if (lastAsst) mediaTurnNums = [lastAsst.turn];
         } else {
-          // "auto": prefer last turn if it has media, otherwise latest turn containing media!
-          const latestMediaTurn = [...assistantTurns].reverse().find((t) => t.videos_count > 0 || t.images > 0);
+          // "auto": prefer last turn if it has media/files, otherwise latest turn containing media/files!
+          const latestMediaTurn = [...assistantTurns].reverse().find(hasPullableArtifacts);
           if (latestMediaTurn) mediaTurnNums = [latestMediaTurn.turn];
         }
       }
@@ -3063,11 +3114,48 @@ class WorkerManager {
       };
 
       for (const turnNum of mediaTurnNums) {
-        const tObj = assistantTurns.find((t) => t.turn === turnNum);
+        let tObj = assistantTurns.find((t) => t.turn === turnNum);
         if (!tObj) continue;
 
-        // 1) Download videos (prefer direct authenticated session.fetch preserving original filename!)
+        // Scroll through top, middle & bottom of this exact turn so lazy <video> players & attachment cards mount cleanly
+        await wc
+          .executeJavaScript(
+            `(async () => {
+              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+              if (!c) return;
+              c.scrollIntoView({ block: 'start' });
+              await new Promise(r => setTimeout(r, 600));
+              const mr = c.querySelector('model-response') || c;
+              const children = Array.from(mr.querySelectorAll('video, .attachment-container, button[data-test-id="download-button"], button[aria-label*="Tải" i], button[aria-label*="Download" i]'));
+              for (const el of children.slice(0, 6)) {
+                el.scrollIntoView({ block: 'center' });
+                await new Promise(r => setTimeout(r, 250));
+              }
+              mr.scrollIntoView({ block: 'center' });
+              await new Promise(r => setTimeout(r, 600));
+              mr.scrollIntoView({ block: 'end' });
+              // Wait up to 2.5s if a <video> element exists without src yet
+              const deadline = Date.now() + 2500;
+              while (Date.now() < deadline) {
+                const vids = Array.from(mr.querySelectorAll('video'));
+                if (vids.length > 0 && vids.every(v => Boolean(v.src || v.currentSrc || v.querySelector('source')?.src))) break;
+                await new Promise(r => setTimeout(r, 250));
+              }
+            })()`,
+            true
+          )
+          .catch(() => {});
+
+        // Refresh this turn's live media/attachment list right after scrolling it into view
+        const refreshedSnap = await this._extractThreadSnapshot(wc).catch(() => null);
+        if (refreshedSnap && Array.isArray(refreshedSnap.turns)) {
+          const fresh = refreshedSnap.turns.find((t) => t.role === "assistant" && t.turn === turnNum);
+          if (fresh) tObj = fresh;
+        }
+
+        // 1) Download videos (direct authenticated session.fetch preserving original filename, plus fallback button click!)
         const videos = tObj.videos || [];
+        let downloadedVidCount = 0;
         for (let vi = 0; vi < videos.length; vi++) {
           const v = videos[vi];
           let fname = `turn${turnNum}_video_${vi + 1}.mp4`;
@@ -3079,9 +3167,9 @@ class WorkerManager {
           const dest = uniquePath(fname);
           try {
             const saved = await this.saveMediaUrl(wc, v.src, dest);
+            downloadedVidCount++;
             downloadedFiles.push({ turn: turnNum, kind: "video", ...saved });
           } catch (err) {
-            // Fallback: trigger video download button via Electron will-download
             const dl = await this.triggerDownload(
               wc,
               outDir,
@@ -3094,10 +3182,39 @@ class WorkerManager {
                 b.click();
                 return true;
               })()`,
-              45000
+              90000
             ).catch(() => null);
-            if (dl) downloadedFiles.push({ turn: turnNum, kind: "video", ...dl });
-            else downloadedFiles.push({ turn: turnNum, kind: "video", error: err instanceof Error ? err.message : String(err) });
+            if (dl && dl.file_path) {
+              downloadedVidCount++;
+              downloadedFiles.push({ turn: turnNum, kind: "video", ...dl });
+            } else {
+              downloadedFiles.push({ turn: turnNum, kind: "video", error: err instanceof Error ? err.message : String(err) });
+            }
+          }
+        }
+
+        // If <video src> wasn't exposed directly but "Tải video xuống" button(s) exist, click them directly!
+        const vidBtnCount = Number(tObj.video_download_buttons || 0);
+        if (downloadedVidCount === 0 && vidBtnCount > 0) {
+          for (let vi = 0; vi < vidBtnCount; vi++) {
+            const dl = await this.triggerDownload(
+              wc,
+              outDir,
+              `(() => {
+                const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+                const btns = c ? Array.from(c.querySelectorAll('model-response button[aria-label*="Tải video" i], model-response button[aria-label*="Download video" i]')) : [];
+                const b = btns[${vi}];
+                if (!b) return false;
+                b.scrollIntoView({ block: 'center' });
+                b.click();
+                return true;
+              })()`,
+              90000
+            ).catch(() => null);
+            if (dl && dl.file_path) {
+              downloadedFiles.push({ turn: turnNum, kind: "video", ...dl });
+              await delay(300);
+            }
           }
         }
 
@@ -3135,6 +3252,39 @@ class WorkerManager {
               const saved = await this.saveMediaUrl(wc, img.src, dest);
               downloadedFiles.push({ turn: turnNum, kind: "image", ...saved });
             } catch {}
+          }
+        }
+
+        // 3) Download attached files (.zip, .mp4, .pdf, .wav, .json, etc. inside .attachment-container / "Tải <name> xuống")
+        const attachments = Array.isArray(tObj.attachments) ? tObj.attachments : [];
+        for (let ai = 0; ai < attachments.length; ai++) {
+          const att = attachments[ai];
+          const dl = await this.triggerDownload(
+            wc,
+            outDir,
+            `(() => {
+              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+              if (!c) return false;
+              const isAttBtn = (btn) => {
+                const aria = (btn.getAttribute('aria-label') || '').trim();
+                if (!aria) return false;
+                if (/tải mã xuống|download code|tải hình ảnh|download image|download full size|tải video|download video/i.test(aria)) return false;
+                return /^tải\\s+.+\\s+xuống$/i.test(aria) || /^download\\s+.+$/i.test(aria);
+              };
+              const btns = Array.from(c.querySelectorAll('model-response button')).filter(isAttBtn);
+              const b = btns[${ai}];
+              if (!b) return false;
+              b.scrollIntoView({ block: 'center' });
+              b.click();
+              return true;
+            })()`,
+            120000
+          ).catch((e) => ({ error: e instanceof Error ? e.message : String(e) }));
+          if (dl && dl.file_path) {
+            downloadedFiles.push({ turn: turnNum, kind: (att.file_type || "file").toLowerCase(), attachment_name: att.name, ...dl });
+            await delay(400);
+          } else if (dl && dl.error) {
+            downloadedFiles.push({ turn: turnNum, kind: (att.file_type || "file").toLowerCase(), attachment_name: att.name, error: dl.error });
           }
         }
       }

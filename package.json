@@ -1,6 +1,6 @@
 {
   "name": "ai-web-shell",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Unified Single-Binary Portable AI Web Shell & CLI for Gemini Ultra + ChatGPT Projects + $0 Multi-Engine TTS (AI Studio Gemini 3.8 Flash TTS, ChatGPT 9 Voices, Gemini XqA3Ic)",
   "main": "src/main.js",
   "private": true,

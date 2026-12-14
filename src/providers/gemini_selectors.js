@@ -42,6 +42,8 @@ const TASK_TAB_LABELS = ["Nhiệm vụ", "Tasks", "Task"];
 
 const CONSENT_BUTTON_TEXTS = ["Đồng ý", "Dùng thử", "Agree", "Try it"];
 const START_RESEARCH_TEXTS = ["Bắt đầu nghiên cứu", "Start research"];
+const APPROVAL_ALLOW_LABELS = ["cho phép", "chấp nhận", "xác nhận", "allow", "approve", "accept", "confirm", "yes, allow"];
+const APPROVAL_DENY_LABELS = ["bỏ qua", "từ chối", "hủy", "không cho phép", "skip", "dismiss", "deny", "reject", "cancel", "decline"];
 
 module.exports = {
   GEMINI_APP_URL,
@@ -52,4 +54,6 @@ module.exports = {
   TASK_TAB_LABELS,
   CONSENT_BUTTON_TEXTS,
   START_RESEARCH_TEXTS,
+  APPROVAL_ALLOW_LABELS,
+  APPROVAL_DENY_LABELS,
 };

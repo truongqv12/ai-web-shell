@@ -141,6 +141,8 @@ function parseArgs(argv) {
     else if (a === "--tag") opts.tag = argv[++i];
     else if (a === "--turn") opts.turn = argv[++i];
     else if (a === "--no-media") opts.noMedia = true;
+    else if (a === "--approve" || a === "--auto-approve") opts.autoApprove = true;
+    else if (a === "--no-auto-approve") opts.noAutoApprove = true;
     else if (a === "--include") opts.include.push(argv[++i]);
     else if (a === "--ignore") opts.ignore.push(argv[++i]);
     else if (a === "--packer") opts.packer = argv[++i];
@@ -291,8 +293,9 @@ Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
   submit [prompt] [options]                        Async submit only (returns job_id + chat_url; supports --tag)
   collect [options]                                Collect async job_id / chat_url
   read <tag|chat_url|id> [--out-md file.md]        Read full conversation as Markdown (Gemini & ChatGPT)
-  check <tag|chat_url|id> [--tag name]             (Gemini) Fast non-blocking status check for async Task / Computer chats
-  pull <tag|chat_url|id> [--out dir] [--turn ...]  (Gemini) Pull Markdown + auto-download generated .mp4 videos & images
+  check <tag|chat_url|id> [--tag n] [--approve]    (Gemini) Fast non-blocking status check (with optional --approve auto-accept)
+  approve <tag|chat_url|id> [--tag name]           (Gemini) Auto-click pending Skill/Tool confirmation ([Cho phép] / [Allow])
+  pull <tag|chat_url|id> [--out dir] [--turn ...]  (Gemini) Pull Markdown + auto-download .mp4 videos, images & .zip files
   import-cookies <file1> [file2 ...]               Import Netscape .txt or Cookie-Editor .json cookies
   show | hide | jobs | purge [--http-cache] [--evict] | recycle [--recreate]
 
@@ -310,6 +313,7 @@ Common Options for run / submit:
   --tag <name>              Assign/lookup short session tag in sessions.json (e.g. --tag ep06)
   --turn <auto|last|all|N>  (Gemini pull) Which turn(s) to download media from (default: auto = latest turn with media)
   --no-media                (Gemini pull) Pull Markdown only without downloading videos/images
+  --auto-approve / --approve Auto-click Skill/Tool approval ([Cho phép]/[Allow]) on check/collect/run (default ON for run/collect; use --no-auto-approve to disable)
   --model <model>           Gemini: auto|hydrogen|neon|carbon            | ChatGPT: gpt-6.2|gpt-6|gpt-5.6-sol
   --effort, -e <level>      Gemini: low|medium|high|max                  | ChatGPT: instant|medium|high|max
   --project, -P <name|url>  (ChatGPT) Start chat inside a specific Project
@@ -432,10 +436,23 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "check": {
       if (provider !== "gemini") throw new Error("Async task check is currently supported on 'gemini' provider");
       const rawTarget = opts.chatUrl || positional[0] || "";
-      if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>]");
+      if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>] [--auto-approve]");
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/check`, { chat_url: target, tag: opts.tag || "" }, 45000);
+      return httpJson(
+        "POST",
+        `${api}/check`,
+        { chat_url: target, tag: opts.tag || "", auto_approve: Boolean(opts.autoApprove) },
+        60000
+      );
+    }
+    case "approve": {
+      if (provider !== "gemini") throw new Error("Task approval is currently supported on 'gemini' provider");
+      const rawTarget = opts.chatUrl || positional[0] || "";
+      if (!rawTarget) throw new Error("Usage: ai-cli gemini approve <tag|chat_url|id> [--tag <name>]");
+      const target = resolveChatTarget(rawTarget);
+      await ensureShellRunning(true);
+      return httpJson("POST", `${api}/approve`, { chat_url: target, tag: opts.tag || "" }, 60000);
     }
     case "pull": {
       if (provider !== "gemini") throw new Error("Async task artifact pull is currently supported on 'gemini' provider");
@@ -535,6 +552,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           mode: opts.mode || "chat",
           output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
           timeout_sec: tSec,
+          auto_approve: opts.noAutoApprove ? false : true,
         },
         (tSec + 180) * 1000
       );
@@ -568,6 +586,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           timeout_sec: tSec,
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
+          auto_approve: opts.noAutoApprove ? false : true,
         },
         (tSec + 180) * 1000
       );

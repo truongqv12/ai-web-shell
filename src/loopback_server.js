@@ -227,7 +227,24 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
         return sendJson(res, 200, await mgr.readConversation(body.chat_url || body.id || "", { tag: body.tag || "" }));
       }
       if (subPath === "/check" && typeof mgr.checkTask === "function") {
-        return sendJson(res, 200, await mgr.checkTask(body.chat_url || body.id || "", { tag: body.tag || "" }));
+        return sendJson(
+          res,
+          200,
+          await mgr.checkTask(body.chat_url || body.id || "", {
+            tag: body.tag || "",
+            auto_approve: Boolean(body.auto_approve),
+          })
+        );
+      }
+      if (subPath === "/approve" && typeof mgr.approveTask === "function") {
+        return sendJson(
+          res,
+          200,
+          await mgr.approveTask(body.chat_url || body.id || "", {
+            tag: body.tag || "",
+            max_clicks: Number(body.max_clicks || 3),
+          })
+        );
       }
       if (subPath === "/pull" && typeof mgr.pullTask === "function") {
         return sendJson(

@@ -13,6 +13,8 @@ const {
   TASK_TAB_LABELS,
   CONSENT_BUTTON_TEXTS,
   START_RESEARCH_TEXTS,
+  APPROVAL_ALLOW_LABELS,
+  APPROVAL_DENY_LABELS,
 } = require("./gemini_selectors");
 const { upsertSession, extractConversationId } = require("../session_store");
 
@@ -2064,7 +2066,88 @@ class WorkerManager {
     return dlPromise;
   }
 
-  async waitGenerationIdle(webContents, timeoutMs, mode = "chat", prevResponseCount = 0) {
+  async _detectAndClickApproval(webContents, { click = false } = {}) {
+    const allowJson = JSON.stringify(APPROVAL_ALLOW_LABELS);
+    const denyJson = JSON.stringify(APPROVAL_DENY_LABELS);
+    const found = await webContents
+      .executeJavaScript(
+        `(() => {
+          const allowLabels = ${allowJson};
+          const denyLabels = ${denyJson};
+          const isVisible = (el) => {
+            if (!el) return false;
+            const s = window.getComputedStyle(el);
+            if (s.display === 'none' || s.visibility === 'hidden' || s.opacity === '0') return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          const norm = (el) => (el.innerText || el.getAttribute('aria-label') || '').replace(/\\s+/g, ' ').trim().toLowerCase();
+          const isEnabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
+          const matchesList = (txt, list) => list.some(l => txt === l);
+
+          const containers = Array.from(document.querySelectorAll('div.conversation-container'));
+          const lastMr = containers.length ? containers[containers.length - 1].querySelector('model-response') : null;
+          const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')).filter(isVisible);
+          const scopes = [...dialogs, ...(lastMr ? [lastMr] : [])];
+
+          for (const scope of scopes) {
+            const btns = Array.from(scope.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && isEnabled(b));
+            const allowBtn = btns.find(b => matchesList(norm(b), allowLabels));
+            if (!allowBtn) continue;
+            // Require a paired Skip/Deny/Cancel button nearby so we never false-trigger on unrelated buttons
+            let card = allowBtn.parentElement;
+            let denyBtn = null;
+            for (let depth = 0; depth < 6 && card && card !== document.body; depth++) {
+              const sibs = Array.from(card.querySelectorAll('button, [role="button"]')).filter(b => b !== allowBtn && isVisible(b));
+              denyBtn = sibs.find(b => matchesList(norm(b), denyLabels)) || null;
+              if (denyBtn) break;
+              card = card.parentElement;
+            }
+            if (!denyBtn) continue;
+
+            allowBtn.scrollIntoView({ block: 'center', inline: 'center' });
+            const r = allowBtn.getBoundingClientRect();
+            const promptCard = (card && (card.parentElement || card)) || scope;
+            const promptText = ((promptCard.innerText || '').replace(/\\s+/g, ' ').trim()).slice(0, 320);
+            if (${Boolean(click)}) {
+              allowBtn.click();
+            }
+            return {
+              pending: true,
+              allow_label: (allowBtn.innerText || allowBtn.getAttribute('aria-label') || '').trim(),
+              deny_label: (denyBtn.innerText || denyBtn.getAttribute('aria-label') || '').trim(),
+              prompt: promptText,
+              rect: { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) },
+            };
+          }
+          return null;
+        })()`,
+        true
+      )
+      .catch(() => null);
+
+    if (!found || !click) return found;
+
+    // Verify click took effect; if same approval button is still visible, fire trusted Chromium pointer click
+    await delay(450);
+    const stillThere = await this._detectAndClickApproval(webContents, { click: false });
+    if (stillThere && found.rect && found.rect.x > 0 && found.rect.y > 0) {
+      await webContents.focus();
+      webContents.sendInputEvent({ type: "mouseMove", x: found.rect.x, y: found.rect.y });
+      await delay(80);
+      webContents.sendInputEvent({ type: "mouseDown", x: found.rect.x, y: found.rect.y, button: "left", clickCount: 1 });
+      webContents.sendInputEvent({ type: "mouseUp", x: found.rect.x, y: found.rect.y, button: "left", clickCount: 1 });
+    }
+    await delay(1400);
+    return {
+      approved: true,
+      allow_label: found.allow_label,
+      deny_label: found.deny_label,
+      prompt: found.prompt,
+    };
+  }
+
+  async waitGenerationIdle(webContents, timeoutMs, mode = "chat", prevResponseCount = 0, { autoApprove = true } = {}) {
     const researchTexts = JSON.stringify(START_RESEARCH_TEXTS);
     const tStart = Date.now();
     const deadline = tStart + timeoutMs;
@@ -2074,12 +2157,36 @@ class WorkerManager {
     let startedResearchAt = 0;
     let confirmClicked = false;
     let confirmClicks = 0;
+    const autoApprovals = [];
     let lastReportLen = 0;
     let stableCount = 0;
     await delay(1000);
 
     while (Date.now() < deadline) {
       this.assertNotBlocked(webContents);
+
+      // Check for Gemini Skill/Tool/Permission confirmation cards ([Bỏ qua] [Cho phép] / [Skip] [Allow])
+      const pendingApproval = await this._detectAndClickApproval(webContents, { click: false });
+      if (pendingApproval && pendingApproval.pending) {
+        if (autoApprove && autoApprovals.length < 10) {
+          const clicked = await this._detectAndClickApproval(webContents, { click: true });
+          if (clicked) autoApprovals.push({ allow_label: clicked.allow_label, prompt: clicked.prompt });
+          sawActive = true;
+          stableCount = 0;
+          await delay(1500);
+          continue;
+        }
+        return {
+          confirm_clicked: confirmClicked,
+          waiting_approval: true,
+          pending_approval: {
+            allow_label: pendingApproval.allow_label,
+            deny_label: pendingApproval.deny_label,
+            prompt: pendingApproval.prompt,
+          },
+          auto_approvals: autoApprovals,
+        };
+      }
       const probe = await webContents.executeJavaScript(
         `(() => {
           const starts = ${researchTexts};
@@ -2267,7 +2374,7 @@ class WorkerManager {
         if (!isResearch) {
           if (sawActive || Date.now() - tStart > 2500) {
             await delay(500);
-            return { confirm_clicked: false };
+            return { confirm_clicked: false, auto_approvals: autoApprovals };
           }
         } else {
           const elapsedSinceStart = Date.now() - tStart;
@@ -2334,7 +2441,7 @@ class WorkerManager {
     );
   }
 
-  async _collectInternal({ job_id, chat_url, mode = "chat", output_dir = "", timeout_sec = 180 }) {
+  async _collectInternal({ job_id, chat_url, mode = "chat", output_dir = "", timeout_sec = 180, auto_approve = true }) {
     const t0 = Date.now();
     const outDir = output_dir ? path.resolve(output_dir) : this.defaultOutDir;
     const timeoutMs = Math.max(10, Number(timeout_sec) || 180) * 1000;
@@ -2394,7 +2501,7 @@ class WorkerManager {
       const prevResponseCount = (job && Number(job.prevResponseCount)) || 0;
       let idleMeta;
       try {
-        idleMeta = await this.waitGenerationIdle(wc, timeoutMs, effMode, prevResponseCount);
+        idleMeta = await this.waitGenerationIdle(wc, timeoutMs, effMode, prevResponseCount, { autoApprove: auto_approve !== false });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
         if (/timed out/i.test(msg)) {
@@ -2613,6 +2720,8 @@ class WorkerManager {
       mode: effMode,
       chat_url: finalUrl,
       collect_elapsed_ms: Date.now() - t0,
+      ...(idleMeta && idleMeta.waiting_approval ? { status: "waiting_approval", pending_approval: idleMeta.pending_approval } : {}),
+      ...(idleMeta && Array.isArray(idleMeta.auto_approvals) && idleMeta.auto_approvals.length > 0 ? { auto_approvals: idleMeta.auto_approvals } : {}),
       memory_snapshot: {
         total_working_set_mb: memory.total_working_set_mb,
         renderer_mb: memory.renderer_mb,
@@ -2636,6 +2745,7 @@ class WorkerManager {
         mode: params.mode || "chat",
         output_dir: params.output_dir || "",
         timeout_sec: params.timeout_sec || 180,
+        auto_approve: params.auto_approve !== false,
       });
       return {
         ...collected,
@@ -2945,9 +3055,11 @@ class WorkerManager {
       const t0 = Date.now();
       const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: true });
       const extracted = await this._extractThreadSnapshot(wc);
+      const pendingApproval = await this._detectAndClickApproval(wc, { click: false });
       const fullMarkdown = this._buildThreadMarkdown(extracted);
       const lastAssistant = [...(extracted.turns || [])].reverse().find((t) => t.role === "assistant")?.text || "";
 
+      const status = extracted.is_generating ? "running" : pendingApproval ? "waiting_approval" : "completed";
       const cleanTag = String(tag || "").trim();
       upsertSession({
         provider: "gemini",
@@ -2955,7 +3067,7 @@ class WorkerManager {
         tag: cleanTag || undefined,
         chat_url: extracted.url,
         title: extracted.title || undefined,
-        status: extracted.is_complete ? "completed" : "running",
+        status,
       });
 
       return {
@@ -2968,8 +3080,9 @@ class WorkerManager {
         tag: cleanTag || null,
         is_computer_task: extracted.is_computer_task,
         plan_pill: extracted.plan_pill,
-        status: extracted.is_complete ? "completed" : "running",
-        is_complete: extracted.is_complete,
+        status,
+        is_complete: status === "completed",
+        pending_approval: pendingApproval ? { allow_label: pendingApproval.allow_label, deny_label: pendingApproval.deny_label, prompt: pendingApproval.prompt } : null,
         header_chips: extracted.header_chips,
         turn_count: extracted.container_count || extracted.turn_count,
         full_markdown: fullMarkdown,
@@ -2980,11 +3093,23 @@ class WorkerManager {
     });
   }
 
-  checkTask(chatUrlOrId, { tag = "" } = {}) {
+  checkTask(chatUrlOrId, { tag = "", auto_approve = false } = {}) {
     return this._enqueue(async () => {
       const t0 = Date.now();
       const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: true });
+
+      const autoApproved = [];
+      if (auto_approve) {
+        for (let i = 0; i < 3; i++) {
+          const res = await this._detectAndClickApproval(wc, { click: true });
+          if (!res) break;
+          autoApproved.push({ allow_label: res.allow_label, deny_label: res.deny_label, prompt: res.prompt });
+          await delay(800);
+        }
+      }
+
       const extracted = await this._extractThreadSnapshot(wc);
+      const pendingApproval = await this._detectAndClickApproval(wc, { click: false });
       const assistantTurns = (extracted.turns || []).filter((t) => t.role === "assistant");
       const lastAsst = assistantTurns[assistantTurns.length - 1] || null;
       const turnsWithMedia = assistantTurns
@@ -3005,7 +3130,7 @@ class WorkerManager {
         }));
 
       const cleanTag = String(tag || "").trim();
-      const status = extracted.is_generating ? "running" : "completed";
+      const status = extracted.is_generating ? "running" : pendingApproval ? "waiting_approval" : "completed";
       upsertSession({
         provider: "gemini",
         mode: extracted.is_computer_task ? "task" : "chat",
@@ -3022,6 +3147,8 @@ class WorkerManager {
         is_computer_task: extracted.is_computer_task,
         plan_pill: extracted.plan_pill,
         is_generating: extracted.is_generating,
+        pending_approval: pendingApproval ? { allow_label: pendingApproval.allow_label, deny_label: pendingApproval.deny_label, prompt: pendingApproval.prompt } : null,
+        ...(autoApproved.length > 0 ? { auto_approved: autoApproved, approved_count: autoApproved.length } : {}),
         title: extracted.title,
         chat_url: extracted.url,
         conversation_id: extractConversationId(extracted.url),
@@ -3039,6 +3166,62 @@ class WorkerManager {
             }
           : null,
         turns_with_media: turnsWithMedia,
+        elapsed_ms: Date.now() - t0,
+      };
+    });
+  }
+
+  approveTask(chatUrlOrId, { tag = "", max_clicks = 3 } = {}) {
+    return this._enqueue(async () => {
+      const t0 = Date.now();
+      const { wc } = await this._loadAndHydrateThread(chatUrlOrId, { scrollAll: false });
+      await wc
+        .executeJavaScript(
+          `(() => {
+            const scroller = document.querySelector('infinite-scroller, .chat-history, main [class*="scroll"]') || document.scrollingElement || document.documentElement;
+            if (scroller) scroller.scrollTop = scroller.scrollHeight || 0;
+          })()`,
+          true
+        )
+        .catch(() => {});
+      await delay(500);
+
+      const approvals = [];
+      const cap = Math.max(1, Math.min(10, Number(max_clicks) || 3));
+      for (let i = 0; i < cap; i++) {
+        const res = await this._detectAndClickApproval(wc, { click: true });
+        if (!res) break;
+        approvals.push({ allow_label: res.allow_label, deny_label: res.deny_label, prompt: res.prompt });
+        await delay(1000);
+      }
+
+      const extracted = await this._extractThreadSnapshot(wc);
+      const pendingApproval = await this._detectAndClickApproval(wc, { click: false });
+      const status = extracted.is_generating ? "running" : pendingApproval ? "waiting_approval" : "completed";
+      const cleanTag = String(tag || "").trim();
+      upsertSession({
+        provider: "gemini",
+        mode: extracted.is_computer_task ? "task" : "chat",
+        tag: cleanTag || undefined,
+        chat_url: extracted.url,
+        title: extracted.title || undefined,
+        status,
+      });
+
+      return {
+        ok: true,
+        provider: "gemini",
+        approved_count: approvals.length,
+        approvals,
+        status,
+        is_generating: extracted.is_generating,
+        is_computer_task: extracted.is_computer_task,
+        plan_pill: extracted.plan_pill,
+        pending_approval: pendingApproval ? { allow_label: pendingApproval.allow_label, deny_label: pendingApproval.deny_label, prompt: pendingApproval.prompt } : null,
+        title: extracted.title,
+        chat_url: extracted.url,
+        conversation_id: extractConversationId(extracted.url),
+        tag: cleanTag || null,
         elapsed_ms: Date.now() - t0,
       };
     });

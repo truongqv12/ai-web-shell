@@ -102,7 +102,8 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 | **List recent chats** | `& $AI gemini chats --limit 15` |
 | **Read full conversation as Markdown** | `& $AI gemini read "<tag\|url>" --out-md thread.md` |
 | **Async Task / Computer Chat (`Nhiệm vụ` / `Máy tính`)** | `& $AI gemini submit --mode task --tag ep07 --prompt-file task.txt` *(or follow up: `--chat-url ep07 "Duyệt, chạy Giai đoạn 2"`)* |
-| **Check Task status (non-blocking, instant)** | `& $AI gemini check ep07` *(returns `status: running\|completed`, `plan_pill`, `turns_with_media`)* |
+| **Check Task status (non-blocking, instant)** | `& $AI gemini check ep07 [--approve]` *(returns `status: running\|waiting_approval\|completed`, `plan_pill`, `pending_approval`, `turns_with_media`; pass `--approve` to auto-click `[Cho phép]` / `[Allow]`)* |
+| **Approve paused Skill/Tool prompt** | `& $AI gemini approve ep07` *(clicks pending `[Cho phép]` / `[Allow]` confirmation card so Gemini resumes; `run`/`collect` auto-approve by default, pass `--no-auto-approve` to opt out)* |
 | **Pull Task outputs (Markdown + `.mp4` + images + `.zip`/files)** | `& $AI gemini pull ep07 --out .\ep07` *(auto-saves `last_response.md`, `full_thread.md`, `pull_manifest.json` + downloads `.mp4` videos, images & `.zip`/file attachment cards; `--turn auto\|last\|all\|<N>`)* |
 | Chat / coding / advisory | `& $AI gemini run --model carbon --effort medium --prompt-file prompt.txt` |
 | Same-session follow-up | `& $AI gemini run --chat-url "<url>" --effort low "Follow-up"` |
@@ -115,7 +116,7 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 - **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**) *(auto-skipped on `--mode task` / `--mode computer` and existing Computer Task threads)*
 - **Async Task Workflow ("Chat Nhiệm Vụ" — Fire & Forget → Check Later → Pull)**:
   1. Submit without blocking: `& $AI gemini submit --mode task --tag ep07 --prompt-file brief.txt` (or continue an existing task thread by tag: `& $AI gemini submit --chat-url ep07 "Đã duyệt, chạy Giai đoạn 2"`).
-  2. Check later anytime (non-blocking): `& $AI gemini check ep07` → inspect `status` (`running` / `completed`), `plan_pill` (`Hoàn tất`), `last_turn.preview`, and `turns_with_media`.
+  2. Check later anytime (non-blocking): `& $AI gemini check ep07 --approve` → inspect `status` (`running` / `waiting_approval` / `completed`), `plan_pill` (`Hoàn tất`), `pending_approval`, `last_turn.preview`, and `turns_with_media` (and auto-accept `[Cho phép]`/`[Allow]` on Skill/Tool confirmation prompts — or call `& $AI gemini approve ep07` directly).
   3. Pull all outputs when ready: `& $AI gemini pull ep07 --out .\ep07` → downloads Markdown + every generated `.mp4` video (preserving original filename), image, and attached `.zip`/file pack into `.\ep07`.
 - **Effort**: `high` / `max` (*Cao*, **default max for chat/deep_research**) | `medium` (*Trung bình*) | `low` (*Thấp*)
 - **Timing**: Video ~2–5 min (`--timeout 420`, auto-accepts *"Lời nhắc về việc tạo video"*); Deep Research ~10–35 min on `4 Carbon` (use `submit` → `collect`).

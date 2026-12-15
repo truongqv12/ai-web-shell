@@ -102,8 +102,8 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 | **List recent chats** | `& $AI gemini chats --limit 15` |
 | **Read full conversation as Markdown** | `& $AI gemini read "<tag\|url>" --out-md thread.md` |
 | **Async Task / Computer Chat (`Nhiệm vụ` / `Máy tính`)** | `& $AI gemini submit --mode task --tag ep07 --prompt-file task.txt` *(or follow up: `--chat-url ep07 "Duyệt, chạy Giai đoạn 2"`)* |
-| **Check Task status (non-blocking, instant)** | `& $AI gemini check ep07 [--approve]` *(returns `status: running\|waiting_approval\|completed`, `plan_pill`, `pending_approval`, `turns_with_media`; pass `--approve` to auto-click `[Cho phép]` / `[Allow]`)* |
-| **Approve paused Skill/Tool prompt** | `& $AI gemini approve ep07` *(clicks pending `[Cho phép]` / `[Allow]` confirmation card so Gemini resumes; `run`/`collect` auto-approve by default, pass `--no-auto-approve` to opt out)* |
+| **Check Task status (non-blocking, auto-approves by default)** | `& $AI gemini check ep07` *(returns `status: running\|waiting_approval\|completed`, `plan_pill`, `pending_approval`, `turns_with_media`; **auto-clicks `[Cho phép]` / `[Allow]` by default** — pass `--no-auto-approve` to inspect read-only)* |
+| **Approve paused Skill/Tool prompt** | `& $AI gemini approve ep07` *(explicitly clicks pending `[Cho phép]` / `[Allow]` confirmation card so Gemini resumes; `check`/`run`/`collect` ALL auto-approve by default)* |
 | **Pull Task outputs (Markdown + `.mp4` + images + `.zip`/files)** | `& $AI gemini pull ep07 --out .\ep07` *(auto-saves `last_response.md`, `full_thread.md`, `pull_manifest.json` + downloads `.mp4` videos, images & `.zip`/file attachment cards; `--turn auto\|last\|all\|<N>`)* |
 | Chat / coding / advisory | `& $AI gemini run --model carbon --effort medium --prompt-file prompt.txt` |
 | Same-session follow-up | `& $AI gemini run --chat-url "<url>" --effort low "Follow-up"` |
@@ -116,8 +116,9 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 - **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**) *(auto-skipped on `--mode task` / `--mode computer` and existing Computer Task threads)*
 - **Async Task Workflow ("Chat Nhiệm Vụ" — Fire & Forget → Check Later → Pull)**:
   1. Submit without blocking: `& $AI gemini submit --mode task --tag ep07 --prompt-file brief.txt` (or continue an existing task thread by tag: `& $AI gemini submit --chat-url ep07 "Đã duyệt, chạy Giai đoạn 2"`).
-  2. Check later anytime (non-blocking): `& $AI gemini check ep07 --approve` → inspect `status` (`running` / `waiting_approval` / `completed`), `plan_pill` (`Hoàn tất`), `pending_approval`, `last_turn.preview`, and `turns_with_media` (and auto-accept `[Cho phép]`/`[Allow]` on Skill/Tool confirmation prompts — or call `& $AI gemini approve ep07` directly).
+  2. Check later anytime (non-blocking): `& $AI gemini check ep07` → inspects `status` (`running` / `waiting_approval` / `completed`), `plan_pill` (`Hoàn tất`), `last_turn.preview`, `turns_with_media`, and **automatically clicks `[Cho phép]` / `[Allow]`** on any pending Skill/Tool confirmation prompt by default.
   3. Pull all outputs when ready: `& $AI gemini pull ep07 --out .\ep07` → downloads Markdown + every generated `.mp4` video (preserving original filename), image, and attached `.zip`/file pack into `.\ep07`.
+- **Mandatory Auto-Accept Policy (Default ON)**: `check`, `collect`, and `run` **ALL auto-accept** Gemini Skill/Tool confirmation prompts (`[Cho phép]` / `[Allow]`) by default (pass `--no-auto-approve` ONLY when the user explicitly asks to inspect before approving). **NEVER** stop and ask the user to manually open Gemini Web to click `[Cho phép]` — if `status === "waiting_approval"` ever appears, immediately run `& $AI gemini approve <tag|url>`.
 - **Effort**: `high` / `max` (*Cao*, **default max for chat/deep_research**) | `medium` (*Trung bình*) | `low` (*Thấp*)
 - **Timing**: Video ~2–5 min (`--timeout 420`, auto-accepts *"Lời nhắc về việc tạo video"*); Deep Research ~10–35 min on `4 Carbon` (use `submit` → `collect`).
 

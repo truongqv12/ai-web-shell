@@ -293,7 +293,8 @@ Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
   submit [prompt] [options]                        Async submit only (returns job_id + chat_url; supports --tag)
   collect [options]                                Collect async job_id / chat_url
   read <tag|chat_url|id> [--out-md file.md]        Read full conversation as Markdown (Gemini & ChatGPT)
-  check <tag|chat_url|id> [--tag n] [--approve]    (Gemini) Fast non-blocking status check (with optional --approve auto-accept)
+  check <tag|chat_url|id> [--tag n] [--no-auto-approve]
+                                                   (Gemini) Fast non-blocking status check (auto-clicks [Cho phép]/[Allow] by default)
   approve <tag|chat_url|id> [--tag name]           (Gemini) Auto-click pending Skill/Tool confirmation ([Cho phép] / [Allow])
   pull <tag|chat_url|id> [--out dir] [--turn ...]  (Gemini) Pull Markdown + auto-download .mp4 videos, images & .zip files
   import-cookies <file1> [file2 ...]               Import Netscape .txt or Cookie-Editor .json cookies
@@ -313,7 +314,7 @@ Common Options for run / submit:
   --tag <name>              Assign/lookup short session tag in sessions.json (e.g. --tag ep06)
   --turn <auto|last|all|N>  (Gemini pull) Which turn(s) to download media from (default: auto = latest turn with media)
   --no-media                (Gemini pull) Pull Markdown only without downloading videos/images
-  --auto-approve / --approve Auto-click Skill/Tool approval ([Cho phép]/[Allow]) on check/collect/run (default ON for run/collect; use --no-auto-approve to disable)
+  --auto-approve / --approve Auto-click Skill/Tool approval ([Cho phép]/[Allow]) — default ON for check/collect/run (use --no-auto-approve to disable)
   --model <model>           Gemini: auto|hydrogen|neon|carbon            | ChatGPT: gpt-6.2|gpt-6|gpt-5.6-sol
   --effort, -e <level>      Gemini: low|medium|high|max                  | ChatGPT: instant|medium|high|max
   --project, -P <name|url>  (ChatGPT) Start chat inside a specific Project
@@ -436,13 +437,13 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "check": {
       if (provider !== "gemini") throw new Error("Async task check is currently supported on 'gemini' provider");
       const rawTarget = opts.chatUrl || positional[0] || "";
-      if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>] [--auto-approve]");
+      if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>] [--no-auto-approve]");
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
       return httpJson(
         "POST",
         `${api}/check`,
-        { chat_url: target, tag: opts.tag || "", auto_approve: Boolean(opts.autoApprove) },
+        { chat_url: target, tag: opts.tag || "", auto_approve: opts.noAutoApprove ? false : true },
         60000
       );
     }

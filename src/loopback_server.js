@@ -232,7 +232,7 @@ function startLoopbackServer({ port, userDataDir, providers, getUnifiedMemory, o
           200,
           await mgr.checkTask(body.chat_url || body.id || "", {
             tag: body.tag || "",
-            auto_approve: Boolean(body.auto_approve),
+            auto_approve: body.auto_approve !== false,
           })
         );
       }

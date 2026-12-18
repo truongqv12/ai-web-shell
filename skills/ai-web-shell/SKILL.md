@@ -113,7 +113,7 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 | Deep Research (async — recommended) | `& $AI gemini submit --mode deep_research --prompt-file topic.txt`<br>`& $AI gemini collect --mode deep_research --chat-url "<url>" --timeout 600` |
 | Import cookies (`.txt` or `.json`) | `& $AI gemini import-cookies "accounts_cookies.txt" "gemini_cookies.txt"` |
 
-- **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**) *(auto-skipped on `--mode task` / `--mode computer` and existing Computer Task threads)*
+- **Models**: `carbon` (*4 Carbon*, **default highest for chat/deep_research**) | `neon` | `hydrogen` | `helium` | `auto` (*3.5 Flash Lite*, **default for `--mode image`**; if the Gemini UI no longer lists it, the shell keeps the current model instead of failing) *(auto-skipped on `--mode task` / `--mode computer` and existing Computer Task threads)*
 - **Async Task Workflow ("Chat Nhiệm Vụ" — Fire & Forget → Check Later → Pull)**:
   1. Submit without blocking: `& $AI gemini submit --mode task --tag ep07 --prompt-file brief.txt` (or continue an existing task thread by tag: `& $AI gemini submit --chat-url ep07 "Đã duyệt, chạy Giai đoạn 2"`).
   2. Check later anytime (non-blocking): `& $AI gemini check ep07` → inspects `status` (`running` / `waiting_approval` / `completed`), `plan_pill` (`Hoàn tất`), `last_turn.preview`, `turns_with_media`, and **automatically clicks `[Cho phép]` / `[Allow]`** on any pending Skill/Tool confirmation prompt by default.

@@ -6,6 +6,16 @@ const { Readable } = require("node:stream");
 const { pipeline } = require("node:stream/promises");
 const {
   GEMINI_APP_URL,
+  EDITOR_SELECTOR,
+  USER_TURN_SELECTOR,
+  MODEL_TURN_SELECTOR,
+  MODEL_BODY_SELECTOR,
+  MODEL_TURN_BUSY_SELECTOR,
+  ATTACHMENT_TILE_SELECTOR,
+  ATTACHMENT_REMOVE_SELECTOR,
+  PLUS_MENU_BUTTON_SELECTOR,
+  PLAN_PILL_SELECTOR,
+  TASK_THREAD_SELECTOR,
   MODEL_TEST_IDS,
   EFFORT_LABELS,
   EFFORT_MENU_LABELS,
@@ -16,6 +26,21 @@ const {
   APPROVAL_ALLOW_LABELS,
   APPROVAL_DENY_LABELS,
 } = require("./gemini_selectors");
+const EDITOR_SEL_JSON = JSON.stringify(EDITOR_SELECTOR);
+const USER_TURN_SEL_JSON = JSON.stringify(USER_TURN_SELECTOR);
+const MODEL_TURN_SEL_JSON = JSON.stringify(MODEL_TURN_SELECTOR);
+const MODEL_BODY_SEL_JSON = JSON.stringify(MODEL_BODY_SELECTOR);
+const ATTACH_TILE_SEL_JSON = JSON.stringify(ATTACHMENT_TILE_SELECTOR);
+const ATTACH_REMOVE_SEL_JSON = JSON.stringify(ATTACHMENT_REMOVE_SELECTOR);
+const PLUS_BTN_SEL_JSON = JSON.stringify(PLUS_MENU_BUTTON_SELECTOR);
+const PLAN_PILL_SEL_JSON = JSON.stringify(PLAN_PILL_SELECTOR);
+const TASK_THREAD_SEL_JSON = JSON.stringify(TASK_THREAD_SELECTOR);
+const MODEL_BUSY_SEL_JSON = JSON.stringify(MODEL_TURN_BUSY_SELECTOR);
+// In-page helpers: "turn N" is the Nth div.conversation-container (legacy UI) or the Nth model turn (flat new UI).
+const PAGE_TURN_HELPERS = `
+  const getTurn = (n) => document.querySelectorAll('div.conversation-container')[n] || document.querySelectorAll(${MODEL_TURN_SEL_JSON})[n];
+  const modelOf = (c) => !c ? null : (c.matches(${MODEL_TURN_SEL_JSON}) ? c : (c.querySelector(${MODEL_TURN_SEL_JSON}) || c));
+`;
 const { upsertSession, extractConversationId } = require("../session_store");
 
 function parseCookiesInput(input) {
@@ -739,7 +764,7 @@ class WorkerManager {
       const finder = await this._findModelSwitcherExpr();
       const hasSw = await win.webContents.executeJavaScript(`Boolean(${finder})`, true).catch(() => false);
       if (!hasSw) {
-        await win.webContents.executeJavaScript(`document.querySelector('.ql-editor')?.click(); document.querySelector('.ql-editor')?.focus();`, true).catch(() => {});
+        await win.webContents.executeJavaScript(`document.querySelector(${EDITOR_SEL_JSON})?.click(); document.querySelector(${EDITOR_SEL_JSON})?.focus();`, true).catch(() => {});
       }
       await this.waitForCondition(win.webContents, `Boolean(${finder})`, 8000, 200, "warmUp:model_switcher").catch(() => false);
       const after = await this.getStatus();
@@ -764,9 +789,9 @@ class WorkerManager {
       const isCleanBlank = await wc
         .executeJavaScript(
           `(() => {
-            const hasEditor = Boolean(document.querySelector('.ql-editor'));
-            const hasTurns = document.querySelectorAll('user-query, model-response').length > 0;
-            const hasUploads = document.querySelectorAll('uploader-file-preview, gem-media-attachment').length > 0;
+            const hasEditor = Boolean(document.querySelector(${EDITOR_SEL_JSON}));
+            const hasTurns = document.querySelectorAll(${USER_TURN_SEL_JSON} + ',' + ${MODEL_TURN_SEL_JSON}).length > 0;
+            const hasUploads = document.querySelectorAll(${ATTACH_TILE_SEL_JSON}).length > 0;
             const hasStop = Array.from(document.querySelectorAll('button[aria-label="Ngừng tạo câu trả lời"], button[aria-label="Ngừng trả lời"], button[aria-label="Stop response"]'))
               .some(b => b.getBoundingClientRect().width > 0);
             return hasEditor && !hasTurns && !hasUploads && !hasStop;
@@ -778,8 +803,8 @@ class WorkerManager {
         // Deselect any leftover tool chip and clear any leftover draft text cleanly
         await wc.executeJavaScript(
           `(() => {
-            document.querySelectorAll('toolbox-drawer gem-button[data-test-id="deselect-drawer-item-gem-button"] button').forEach(b => b.click());
-            const ed = document.querySelector('.ql-editor');
+            document.querySelectorAll('toolbox-drawer gem-button[data-test-id="deselect-drawer-item-gem-button"] button, form button[aria-label*="Bỏ chọn công cụ" i], form button[aria-label*="Deselect tool" i]').forEach(b => b.click());
+            const ed = document.querySelector(${EDITOR_SEL_JSON});
             if (ed && (ed.innerText || '').trim().length > 0) {
               ed.focus();
               document.execCommand('selectAll', false, null);
@@ -809,7 +834,7 @@ class WorkerManager {
       if (clickedNew) {
         const ok = await this.waitForCondition(
           wc,
-          `location.pathname === '/app' && Boolean(document.querySelector('.ql-editor'))`,
+          `location.pathname === '/app' && Boolean(document.querySelector(${EDITOR_SEL_JSON}))`,
           6000,
           150
         ).catch(() => false);
@@ -819,7 +844,7 @@ class WorkerManager {
 
     // Fallback: full navigation to /app
     await win.loadURL(this.appUrl);
-    await this.waitForCondition(wc, `Boolean(document.querySelector('.ql-editor'))`, 25000, 150);
+    await this.waitForCondition(wc, `Boolean(document.querySelector(${EDITOR_SEL_JSON}))`, 25000, 150);
     return "full_load";
   }
 
@@ -893,7 +918,7 @@ class WorkerManager {
         await this.mainWindow.loadURL(this.appUrl);
         await this.waitForCondition(
           this.mainWindow.webContents,
-          `Boolean(document.querySelector('.ql-editor'))`,
+          `Boolean(document.querySelector(${EDITOR_SEL_JSON}))`,
           15000,
           200
         ).catch(() => {});
@@ -934,7 +959,7 @@ class WorkerManager {
             .executeJavaScript(
               `(() => ({
                 signedIn: Boolean(window.WIZ_global_data && window.WIZ_global_data['S06Grb']),
-                hasEditor: Boolean(document.querySelector('.ql-editor')),
+                hasEditor: Boolean(document.querySelector(${EDITOR_SEL_JSON})),
                 activeModel: (document.querySelector('[data-test-id="bard-mode-menu-button"], bard-mode-switcher button')?.innerText || '').trim() || null
               }))()`,
               true
@@ -1056,7 +1081,7 @@ class WorkerManager {
       const edRect = await webContents
         .executeJavaScript(
           `(() => {
-            const ed = document.querySelector('.ql-editor, rich-textarea, input-area-v2');
+            const ed = document.querySelector(${EDITOR_SEL_JSON} + ', rich-textarea, input-area-v2');
             if (!ed) return null;
             ed.click();
             ed.focus?.();
@@ -1117,7 +1142,10 @@ class WorkerManager {
 
     await webContents.executeJavaScript(`(${finder})?.click()`, true);
 
-    await this.waitForCondition(
+    // "auto" / "flash-lite" no longer appear in the 2026 model menu (Helium / Neon / Carbon only):
+    // keep whichever model is currently selected instead of failing the whole request.
+    const optionOptional = token === "auto" || token === "flash-lite";
+    const optionPicked = await this.waitForCondition(
       webContents,
       `(() => {
         const byId = document.querySelectorAll('[data-test-id="${testId}"]');
@@ -1145,7 +1173,14 @@ class WorkerManager {
       5000,
       100,
       `selectModel:option:${key}`
-    );
+    ).catch((err) => {
+      if (!optionOptional) throw err;
+      return false;
+    });
+    if (!optionPicked && optionOptional) {
+      webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+      webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+    }
     await delay(250);
     return webContents
       .executeJavaScript(`((${finder})?.innerText || '').trim() || null`, true)
@@ -1162,7 +1197,7 @@ class WorkerManager {
 
     const finder = await this._findModelSwitcherExpr();
     // Focus .ql-editor first so Gemini reveals the inline model/effort button on fresh /app
-    await webContents.executeJavaScript(`document.querySelector('.ql-editor')?.click(); document.querySelector('.ql-editor')?.focus();`, true).catch(() => {});
+    await webContents.executeJavaScript(`document.querySelector(${EDITOR_SEL_JSON})?.click(); document.querySelector(${EDITOR_SEL_JSON})?.focus();`, true).catch(() => {});
     await this.waitForCondition(webContents, `Boolean(${finder})`, 25000, 200, "selectEffort:mode_button");
 
     // Smart-Skip if button label/aria ALREADY displays the requested effort!
@@ -1241,13 +1276,16 @@ class WorkerManager {
           for (const el of items) {
             const r = el.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) continue;
-            const firstLine = ((el.innerText || '').trim().split(/\\r?\\n/)[0] || '').trim().toLowerCase();
+            // The currently selected radio starts with a check icon line ("check_small"), so skip it to reach the real label
+            const lines = (el.innerText || '').trim().split(/\\r?\\n/).map(l => l.trim()).filter(Boolean);
+            const labelLine = (el.getAttribute('aria-checked') === 'true' && lines.length > 1 ? lines[1] : lines[0]) || '';
+            const firstLine = labelLine.toLowerCase();
             if (wanted.some(w => firstLine === w || firstLine.includes(w))) {
               const target = el.querySelector('button') || el;
               const tr = target.getBoundingClientRect();
               target.click();
               return {
-                label: (el.innerText || '').trim().split(/\\r?\\n/)[0].trim(),
+                label: labelLine,
                 x: Math.round(tr.left + tr.width / 2),
                 y: Math.round(tr.top + tr.height / 2),
               };
@@ -1315,7 +1353,7 @@ class WorkerManager {
       const plusRect = await webContents
         .executeJavaScript(
           `(() => {
-            const btn = document.querySelector('button[aria-label="Nội dung tải lên và công cụ"], button[aria-label*="Upload" i], button[aria-label*="tools" i], button[data-test-id="local-images-files-uploader-button"]');
+            const btn = document.querySelector(${PLUS_BTN_SEL_JSON});
             if (!btn) return null;
             const r = btn.getBoundingClientRect();
             if (r.width <= 0 || r.height <= 0) return null;
@@ -1334,7 +1372,7 @@ class WorkerManager {
         await delay(500);
       } else {
         await webContents
-          .executeJavaScript(`document.querySelector('button[aria-label="Nội dung tải lên và công cụ"], button[aria-label*="Upload" i]')?.click()`, true)
+          .executeJavaScript(`document.querySelector(${PLUS_BTN_SEL_JSON})?.click()`, true)
           .catch(() => {});
         openedPlusMenu = true;
         await delay(500);
@@ -1384,13 +1422,13 @@ class WorkerManager {
     await delay(800);
     await this.dismissModals(webContents);
 
-    // Wait until upload previews settle (2026 Gemini uses aria-label="close <filename>" inside uploader-file-preview!)
+    // Wait until upload previews settle (attachment tiles mount immediately; progress indicators vanish when the upload ends)
     await this.waitForCondition(
       webContents,
       `(() => {
-        const previews = document.querySelectorAll('uploader-file-preview, gem-media-attachment');
-        const closeBtns = document.querySelectorAll('uploader-file-preview button[aria-label*="close" i], uploader-file-preview button[aria-label*="đóng" i], uploader-file-preview button[aria-label*="xóa" i], button[aria-label="đóng tệp đính kèm"], button[aria-label*="remove file" i], button[aria-label*="close attachment" i]');
-        const spinning = document.querySelectorAll('uploader-file-preview mat-spinner, uploader-file-preview mat-progress-bar, uploader-file-preview [role="progressbar"], gem-media-attachment mat-spinner, gem-media-attachment mat-progress-bar').length > 0;
+        const previews = document.querySelectorAll(${ATTACH_TILE_SEL_JSON});
+        const closeBtns = document.querySelectorAll(${ATTACH_REMOVE_SEL_JSON});
+        const spinning = document.querySelectorAll('uploader-file-preview mat-spinner, uploader-file-preview mat-progress-bar, uploader-file-preview [role="progressbar"], gem-media-attachment mat-spinner, gem-media-attachment mat-progress-bar, [data-test-id="attachment-tile"] [role="progressbar"], [data-test-id="attachment-tile"] progress, [data-test-id="attachment-tile"] mat-spinner').length > 0;
         const alerts = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-container, .mdc-snackbar__label, [role="alert"], mat-dialog-container'))
           .map(el => (el.innerText || '').trim())
           .filter(t => t && !/^đang tải/i.test(t) && !/^uploading/i.test(t));
@@ -1408,8 +1446,8 @@ class WorkerManager {
     return webContents
       .executeJavaScript(
         `(() => {
-          const closeBtns = Array.from(document.querySelectorAll('uploader-file-preview button[aria-label*="close" i], uploader-file-preview button[aria-label*="đóng" i], uploader-file-preview button[aria-label*="xóa" i], button[aria-label="đóng tệp đính kèm"], button[aria-label*="remove file" i], button[aria-label*="close attachment" i]'));
-          const previews = Array.from(document.querySelectorAll('uploader-file-preview, gem-media-attachment'));
+          const closeBtns = Array.from(document.querySelectorAll(${ATTACH_REMOVE_SEL_JSON}));
+          const previews = Array.from(document.querySelectorAll(${ATTACH_TILE_SEL_JSON}));
           const warnings = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-container, .mdc-snackbar__label, [role="alert"], mat-dialog-container, .error-message, .warning-banner'))
             .map(el => (el.innerText || '').trim())
             .filter(t => t && !/^đang tải/i.test(t) && !/^uploading/i.test(t));
@@ -1449,7 +1487,7 @@ class WorkerManager {
           document.querySelector('.cdk-overlay-backdrop')?.click();
           return false;
         }
-        const btn = document.querySelector('button[aria-label="Nội dung tải lên và công cụ"], button[aria-label*="Upload" i], button[aria-label*="tools" i]');
+        const btn = document.querySelector(${PLUS_BTN_SEL_JSON});
         btn?.click();
         return false;
       })()`,
@@ -1479,7 +1517,7 @@ class WorkerManager {
           const submenuLabels = ['các công cụ khác', 'thêm công cụ', 'công cụ khác', 'more tools', 'other tools'];
           let m = document.querySelector('[data-test-id="more-tools-button"]');
           if (!m) {
-            const root = document.querySelector('.cdk-overlay-container') || document;
+            const root = document.querySelector('[role="menu"]') || document.querySelector('.cdk-overlay-container') || document;
             for (const el of root.querySelectorAll('gem-menu-item, [role="menuitem"], [role="menuitemcheckbox"], button')) {
               const t = (el.innerText || '').trim().toLowerCase();
               if (submenuLabels.some(l => t.includes(l))) {
@@ -1512,7 +1550,7 @@ class WorkerManager {
         .executeJavaScript(
           `(() => {
             const labels = ${labelsJson};
-            const root = document.querySelector('.cdk-overlay-container') || document;
+            const root = document.querySelector('[role="menu"]') || document.querySelector('.cdk-overlay-container') || document;
             return Array.from(root.querySelectorAll('gem-menu-item, [role="menuitemcheckbox"], [role="menuitem"], button'))
               .some(el => labels.some(l => (el.innerText || '').toLowerCase().includes(l.toLowerCase())));
           })()`,
@@ -1529,7 +1567,7 @@ class WorkerManager {
           .executeJavaScript(
             `(() => {
               const submenuLabels = ['các công cụ khác', 'thêm công cụ', 'công cụ khác', 'more tools', 'other tools'];
-              const root = document.querySelector('.cdk-overlay-container') || document;
+              const root = document.querySelector('[role="menu"]') || document.querySelector('.cdk-overlay-container') || document;
               for (const el of root.querySelectorAll('gem-menu-item, [role="menuitem"], button')) {
                 const t = (el.innerText || '').trim().toLowerCase();
                 if (submenuLabels.some(l => t.includes(l))) {
@@ -1553,7 +1591,7 @@ class WorkerManager {
         webContents,
         `(() => {
           const labels = ${labelsJson};
-          const root = document.querySelector('.cdk-overlay-container') || document;
+          const root = document.querySelector('[role="menu"]') || document.querySelector('.cdk-overlay-container') || document;
           for (const el of root.querySelectorAll('gem-menu-item, [role="menuitemcheckbox"], [role="menuitem"], button, .toolbox-drawer-item-list-button')) {
             const t = (el.innerText || '').trim();
             if (labels.some(l => t.toLowerCase().includes(l.toLowerCase()))) {
@@ -1639,16 +1677,16 @@ class WorkerManager {
     // Multi-turn same-session mode: stay on (or load) the specified conversation instead of resetting to /app
     if (targetSession && targetSession !== this.appUrl) {
       if (currentUrl === targetSession) {
-        const hasEditor = await wc.executeJavaScript(`Boolean(document.querySelector('.ql-editor'))`, true).catch(() => false);
+        const hasEditor = await wc.executeJavaScript(`Boolean(document.querySelector(${EDITOR_SEL_JSON}))`, true).catch(() => false);
         if (hasEditor) return "same_session";
       }
       await win.loadURL(targetSession);
-      await this.waitForCondition(wc, `Boolean(document.querySelector('.ql-editor'))`, 25000, 150, "load_session:editor");
+      await this.waitForCondition(wc, `Boolean(document.querySelector(${EDITOR_SEL_JSON}))`, 25000, 150, "load_session:editor");
       return "load_session";
     }
 
     if (continue_chat && /\/app\/[a-zA-Z0-9_-]+/.test(currentUrl)) {
-      const hasEditor = await wc.executeJavaScript(`Boolean(document.querySelector('.ql-editor'))`, true).catch(() => false);
+      const hasEditor = await wc.executeJavaScript(`Boolean(document.querySelector(${EDITOR_SEL_JSON}))`, true).catch(() => false);
       if (hasEditor) return "same_session";
     }
 
@@ -1693,7 +1731,7 @@ class WorkerManager {
     const isExistingComputerThread = Boolean(
       (chat_url || continue_chat) &&
         (await wc
-          .executeJavaScript(`Boolean(document.querySelector('button.computer-use-header-button, button.remy-plan-pill'))`, true)
+          .executeJavaScript(`Boolean(document.querySelector(${TASK_THREAD_SEL_JSON}))`, true)
           .catch(() => false))
     );
 
@@ -1724,7 +1762,8 @@ class WorkerManager {
         .executeJavaScript(
           `(() => {
             const sendBtn = document.querySelector('button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"]');
-            const placeholder = document.querySelector('.ql-editor')?.getAttribute('data-placeholder') || '';
+            const edEl = document.querySelector(${EDITOR_SEL_JSON});
+            const placeholder = edEl?.getAttribute('data-placeholder') || edEl?.getAttribute('aria-placeholder') || '';
             const extraBtns = Array.from(document.querySelectorAll('input-area-v2 button, toolbox-drawer button'))
               .filter(b => b.getBoundingClientRect().width > 0)
               .map(b => ({ aria: b.getAttribute('aria-label'), text: (b.innerText || '').trim().slice(0, 60), disabled: Boolean(b.disabled || b.getAttribute('aria-disabled') === 'true') }));
@@ -1750,7 +1789,7 @@ class WorkerManager {
 
     // Count existing responses BEFORE sending so multi-turn follow-ups wait strictly for the NEW turn!
     const prevResponseCount = await wc
-      .executeJavaScript(`document.querySelectorAll('model-response').length`, true)
+      .executeJavaScript(`document.querySelectorAll(${MODEL_TURN_SEL_JSON}).length`, true)
       .catch(() => 0);
 
     await wc.focus();
@@ -1762,7 +1801,7 @@ class WorkerManager {
       .executeJavaScript(
         `(() => {
           const text = ${JSON.stringify(normalizedPrompt)};
-          const ed = document.querySelector('.ql-editor');
+          const ed = document.querySelector(${EDITOR_SEL_JSON});
           if (!ed) return false;
           ed.scrollIntoView({ block: 'center' });
           ed.click();
@@ -1772,16 +1811,23 @@ class WorkerManager {
             document.execCommand('selectAll', false, null);
             document.execCommand('delete', false, null);
           }
-          // Primary path: synthetic ClipboardEvent('paste') — handled natively by Quill's Clipboard module
+          // Primary path: synthetic ClipboardEvent('paste') — handled natively by the Lexical and legacy Quill editors
           try {
             const dt = new DataTransfer();
             dt.setData('text/plain', text);
             const ev = new ClipboardEvent('paste', { clipboardData: dt, bubbles: true, cancelable: true });
             ed.dispatchEvent(ev);
           } catch {}
-          // Fallback: construct exact Quill <p> lines without innerHTML (Trusted Types safe!) & dispatch InputEvent
-          const curLen = (ed.innerText || '').trim().length;
-          if (curLen < Math.min(16, text.trim().length)) {
+          const enoughText = () => (ed.innerText || '').trim().length >= Math.min(16, text.trim().length);
+          // Fallback 1 (any editor): execCommand('insertText') goes through the editor's own beforeinput pipeline
+          if (!enoughText()) {
+            ed.focus();
+            document.execCommand('selectAll', false, null);
+            document.execCommand('delete', false, null);
+            document.execCommand('insertText', false, text);
+          }
+          // Fallback 2 (legacy Quill only): construct exact <p> lines without innerHTML (Trusted Types safe!) & dispatch InputEvent
+          if (!enoughText() && ed.classList.contains('ql-editor')) {
             ed.replaceChildren();
             for (const line of text.split('\\n')) {
               const p = document.createElement('p');
@@ -1853,7 +1899,7 @@ class WorkerManager {
       // Stop polling early if turn already started (no consent dialog needed)
       const alreadyStarted = await wc
         .executeJavaScript(
-          `document.querySelectorAll('model-response').length > ${prevResponseCount} || /\\/app\\/[a-zA-Z0-9_-]+/.test(location.pathname)`,
+          `document.querySelectorAll(${MODEL_TURN_SEL_JSON}).length > ${prevResponseCount} || /\\/app\\/[a-zA-Z0-9_-]+/.test(location.pathname)`,
           true
         )
         .catch(() => false);
@@ -1870,7 +1916,7 @@ class WorkerManager {
       await wc
         .executeJavaScript(
           `(() => {
-            const ed = (document.querySelector('.ql-editor')?.innerText || '').trim();
+            const ed = (document.querySelector(${EDITOR_SEL_JSON})?.innerText || '').trim();
             const btn = document.querySelector('button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"]');
             if (ed && btn && !btn.disabled && btn.getAttribute('aria-disabled') !== 'true') {
               btn.click();
@@ -1885,7 +1931,7 @@ class WorkerManager {
 
     const turnStarted = await this.waitForCondition(
       wc,
-      `document.querySelectorAll('model-response').length > ${prevResponseCount} || /\\/app\\/[a-zA-Z0-9_-]+/.test(location.pathname) || Boolean(document.querySelector('button[aria-label="Ngừng tạo câu trả lời"], button[aria-label="Stop response"]'))`,
+      `document.querySelectorAll(${MODEL_TURN_SEL_JSON}).length > ${prevResponseCount} || /\\/app\\/[a-zA-Z0-9_-]+/.test(location.pathname) || Boolean(document.querySelector('button[aria-label="Ngừng tạo câu trả lời"], button[aria-label="Stop response"]'))`,
       6000,
       150,
       "submit:turn_started"
@@ -1899,7 +1945,7 @@ class WorkerManager {
             const texts = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-container, .mdc-snackbar__label, [role="alert"], mat-dialog-container, .error-message, .warning-banner, .error-container, [data-test-id*="error"]'))
               .map(el => (el.innerText || '').trim())
               .filter(Boolean);
-            const ed = (document.querySelector('.ql-editor')?.innerText || '').trim().slice(0, 80);
+            const ed = (document.querySelector(${EDITOR_SEL_JSON})?.innerText || '').trim().slice(0, 80);
             const sendBtn = document.querySelector('button[aria-label="Gửi tin nhắn"], button[aria-label="Send message"]');
             return {
               alerts: [...new Set(texts)],
@@ -1916,7 +1962,7 @@ class WorkerManager {
     if (!/\/app\/[a-zA-Z0-9_-]{8,}/.test(wc.getURL() || "")) {
       await this.waitForCondition(
         wc,
-        `/\\/app\\/[a-zA-Z0-9_-]{8,}/.test(location.pathname) || document.querySelectorAll('model-response').length > ${prevResponseCount}`,
+        `/\\/app\\/[a-zA-Z0-9_-]{8,}/.test(location.pathname) || document.querySelectorAll(${MODEL_TURN_SEL_JSON}).length > ${prevResponseCount}`,
         15000,
         250,
         "submit:chat_url"
@@ -1930,7 +1976,7 @@ class WorkerManager {
     // Auto-recover if Gemini frontend silently hung after Send (stayed at /app with 0 new model-response after 19s;
     // healthy turns ALWAYS mint /app/<id> or mount a thinking model-response within ~4-12s!)
     const curUrlAfterSend = wc.getURL() || "";
-    const curRespCount = await wc.executeJavaScript(`document.querySelectorAll('model-response').length`, true).catch(() => 0);
+    const curRespCount = await wc.executeJavaScript(`document.querySelectorAll(${MODEL_TURN_SEL_JSON}).length`, true).catch(() => 0);
     const isSilentFrontendStall =
       !chat_url &&
       !continue_chat &&
@@ -1940,7 +1986,7 @@ class WorkerManager {
 
     if (isSilentFrontendStall) {
       await win.loadURL(this.appUrl);
-      await this.waitForCondition(wc, `Boolean(document.querySelector('.ql-editor'))`, 25000, 150, "retry_stall:editor");
+      await this.waitForCondition(wc, `Boolean(document.querySelector(${EDITOR_SEL_JSON}))`, 25000, 150, "retry_stall:editor");
       await delay(1500);
       return this._submitInternal({ prompt, mode, files, model, effort, chat_url, continue_chat, dry_run, tag, _retryAttempt: _retryAttempt + 1 });
     }
@@ -2085,10 +2131,11 @@ class WorkerManager {
           const isEnabled = (el) => !el.disabled && el.getAttribute('aria-disabled') !== 'true';
           const matchesList = (txt, list) => list.some(l => txt === l);
 
-          const containers = Array.from(document.querySelectorAll('div.conversation-container'));
-          const lastMr = containers.length ? containers[containers.length - 1].querySelector('model-response') : null;
+          const modelTurns = Array.from(document.querySelectorAll(${MODEL_TURN_SEL_JSON}));
+          const lastMr = modelTurns.length ? modelTurns[modelTurns.length - 1] : null;
           const dialogs = Array.from(document.querySelectorAll('mat-dialog-container, [role="dialog"], [role="alertdialog"]')).filter(isVisible);
-          const scopes = [...dialogs, ...(lastMr ? [lastMr] : [])];
+          const cards = Array.from(document.querySelectorAll('[data-test-id="confirmation-action-card"]')).filter(isVisible);
+          const scopes = [...dialogs, ...cards, ...(lastMr ? [lastMr] : [])];
 
           for (const scope of scopes) {
             const btns = Array.from(scope.querySelectorAll('button, [role="button"]')).filter(b => isVisible(b) && isEnabled(b));
@@ -2107,7 +2154,7 @@ class WorkerManager {
 
             allowBtn.scrollIntoView({ block: 'center', inline: 'center' });
             const r = allowBtn.getBoundingClientRect();
-            const promptCard = (card && (card.parentElement || card)) || scope;
+            const promptCard = allowBtn.closest('[data-test-id="confirmation-action-card"]') || (card && (card.parentElement || card)) || scope;
             const promptText = ((promptCard.innerText || '').replace(/\\s+/g, ' ').trim()).slice(0, 320);
             if (${Boolean(click)}) {
               allowBtn.click();
@@ -2255,7 +2302,7 @@ class WorkerManager {
           ).find(isVisible);
           const thinking = Array.from(
             document.querySelectorAll(
-              'model-response thinking-dots-animation, model-response .thinking-dots, ' +
+              ${MODEL_BUSY_SEL_JSON} + ', model-response thinking-dots-animation, model-response .thinking-dots, ' +
               'deep-research-immersive-panel mat-progress-bar, deep-research-immersive-panel mat-spinner, ' +
               'extended-response-panel mat-progress-bar, extended-response-panel mat-spinner, ' +
               'assistant-messages-primary mat-progress-bar, response-container mat-progress-bar, ' +
@@ -2293,7 +2340,7 @@ class WorkerManager {
           const reportCandidates = [
             ...document.querySelectorAll(
               'deep-research-immersive-panel .markdown, extended-response-panel .markdown, immersive-panel .markdown, ' +
-              'deep-research-immersive-panel, extended-response-panel, .immersive-editor, model-response message-content, .model-response-text'
+              'deep-research-immersive-panel, extended-response-panel, .immersive-editor, ' + ${MODEL_BODY_SEL_JSON}
             )
           ].map(el => (el.innerText || '').trim().length);
           const maxLen = reportCandidates.length ? Math.max(...reportCandidates) : 0;
@@ -2302,12 +2349,12 @@ class WorkerManager {
             return { state: 'generating', len: maxLen, hasExport, hasResearchPanel, hasPlanUi: hasEditPlan };
           }
 
-          const allResponses = document.querySelectorAll('model-response');
+          const allResponses = document.querySelectorAll(${MODEL_TURN_SEL_JSON});
           const hasNewResponse = allResponses.length > minResp;
           const hasContent =
             minResp > 0
               ? hasNewResponse && Boolean((allResponses[allResponses.length - 1]?.innerText || '').trim().length > 0)
-              : document.querySelectorAll('model-response message-content, .model-response-text, video, audio').length > 0;
+              : document.querySelectorAll(${MODEL_BODY_SEL_JSON} + ', video, audio').length > 0;
           if (${isResearch}) {
             if (hasEditPlan && !hasResearchPanel && !hasExport) {
               return { state: 'awaiting_confirm', len: maxLen, hasExport, hasResearchPanel, hasPlanUi: true };
@@ -2416,9 +2463,9 @@ class WorkerManager {
           const alerts = Array.from(document.querySelectorAll('.mat-mdc-snack-bar-container, .mdc-snackbar__label, [role="alert"], mat-dialog-container, .error-message, .warning-banner, .error-container, [data-test-id*="error"]'))
             .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
             .filter(Boolean);
-          const ed = (document.querySelector('.ql-editor')?.innerText || '').trim();
-          const resps = Array.from(document.querySelectorAll('model-response')).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
-          const userQueries = Array.from(document.querySelectorAll('user-query')).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
+          const ed = (document.querySelector(${EDITOR_SEL_JSON})?.innerText || '').trim();
+          const resps = Array.from(document.querySelectorAll(${MODEL_TURN_SEL_JSON})).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
+          const userQueries = Array.from(document.querySelectorAll(${USER_TURN_SEL_JSON})).map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 120));
           const stopBtns = Array.from(document.querySelectorAll('button[aria-label*="Ngừng" i], button[aria-label*="Stop" i]')).map(b => b.getAttribute('aria-label'));
           const mainTail = (document.querySelector('main')?.innerText || '').replace(/\\s+/g, ' ').trim().slice(-400);
           return { url: location.href, editor_len: ed.length, editor_head: ed.slice(0, 80), user_queries: userQueries.length, model_responses: resps, stop_btns: stopBtns, alerts: [...new Set(alerts)], main_tail: mainTail };
@@ -2536,8 +2583,8 @@ class WorkerManager {
         const hasTextReplyOnly = await wc
           .executeJavaScript(
             `(() => {
-              const hasVid = Boolean(document.querySelector('model-response video[src], model-response video source[src], generated-video'));
-              const resps = document.querySelectorAll('model-response message-content, .model-response-text');
+              const hasVid = Boolean(document.querySelector('[data-test-id="generated-file-video-player"], model-response video[src], model-response video source[src], generated-video, ' + ${MODEL_TURN_SEL_JSON} + ' video[src]'));
+              const resps = document.querySelectorAll(${MODEL_BODY_SEL_JSON});
               const lastTxt = resps.length ? (resps[resps.length - 1].innerText || '').trim() : '';
               return !hasVid && lastTxt.length > 15;
             })()`,
@@ -2547,7 +2594,7 @@ class WorkerManager {
         const videoWaitMs = hasTextReplyOnly ? 8000 : timeoutMs;
         await this.waitForCondition(
           wc,
-          `Boolean(document.querySelector('model-response video[src], model-response video source[src], video[src], video source[src], button[aria-label*="Tải video" i], button[aria-label*="Download video" i]'))`,
+          `Boolean(document.querySelector('[data-test-id="generated-file-video-player"] video[src], model-response video[src], model-response video source[src], video[src], video source[src], button[aria-label*="Tải video" i], button[aria-label*="Download video" i]'))`,
           videoWaitMs,
           600,
           "collect:video_element"
@@ -2633,10 +2680,10 @@ class WorkerManager {
           `(() => {
             if (${effMode !== "deep_research"}) {
               // For chat/multi-turn: ALWAYS read strictly from the LAST model-response so follow-up turns never grab an older longer turn!
-              const responses = Array.from(document.querySelectorAll('model-response'));
+              const responses = Array.from(document.querySelectorAll(${MODEL_TURN_SEL_JSON}));
               if (responses.length > 0) {
                 const lastResp = responses[responses.length - 1];
-                const lastContent = lastResp.querySelector('message-content, .model-response-text');
+                const lastContent = lastResp.querySelector('[data-model-response-turn-id], message-content, .model-response-text');
                 const t = ((lastContent || lastResp).innerText || '').trim();
                 if (t) return t;
               }
@@ -2650,12 +2697,10 @@ class WorkerManager {
                   '.immersive-editor',
                   'deep-research-immersive-panel',
                   'extended-response-panel',
-                  'model-response message-content',
-                  '.model-response-text',
+                  ${MODEL_BODY_SEL_JSON},
                 ]
               : [
-                  'model-response message-content',
-                  '.model-response-text',
+                  ${MODEL_BODY_SEL_JSON},
                   'deep-research-immersive-panel',
                   '.immersive-editor',
                 ];
@@ -2671,7 +2716,7 @@ class WorkerManager {
               }
             }
             const fallback = [
-              ...document.querySelectorAll('deep-research-immersive-panel, extended-response-panel, .immersive-editor, model-response message-content, .model-response-text')
+              ...document.querySelectorAll('deep-research-immersive-panel, extended-response-panel, .immersive-editor, ' + ${MODEL_BODY_SEL_JSON})
             ].map(el => (el.innerText || '').trim()).filter(Boolean);
             return fallback.length
               ? (${effMode === "deep_research"} ? fallback.sort((a, b) => b.length - a.length)[0] : fallback[fallback.length - 1])
@@ -2856,7 +2901,7 @@ class WorkerManager {
     }
     await this.waitForCondition(
       wc,
-      `document.querySelectorAll('user-query, model-response, div.conversation-container').length > 0`,
+      `document.querySelectorAll(${USER_TURN_SEL_JSON} + ',' + ${MODEL_TURN_SEL_JSON} + ', div.conversation-container').length > 0`,
       20000,
       250,
       "gemini:thread:mount"
@@ -2902,19 +2947,22 @@ class WorkerManager {
           const r = el.getBoundingClientRect();
           return r.width > 0 && r.height > 0;
         };
-        const title = (document.querySelector('.conversation-title, [data-test-id="conversation-title"]')?.innerText || document.title || '').replace(/\\s*-\\s*Google Gemini$/i, '').trim();
-        const planPillEl = document.querySelector('button.remy-plan-pill');
+        // [data-test-id="conversation-title"] only exists in the sidebar history list on the 2026 UI (first hit = newest chat,
+        // not this one), so prefer the legacy header class and otherwise the page title, which carries the open chat's name.
+        const pageTitle = (document.title || '').replace(/\\s*-\\s*Google Gemini$/i, '').trim();
+        const title = ((document.querySelector('.conversation-title')?.innerText || '').trim() || (/^Google Gemini$/i.test(pageTitle) ? '' : pageTitle)).trim();
+        const planPillEl = document.querySelector(${PLAN_PILL_SEL_JSON});
         const planPill = planPillEl ? (planPillEl.innerText || '').replace(/\\s+/g, ' ').trim() : null;
-        const isComputerTask = Boolean(document.querySelector('button.computer-use-header-button, button.remy-plan-pill'));
+        const isComputerTask = Boolean(document.querySelector(${TASK_THREAD_SEL_JSON}));
 
         const stopBtn = Array.from(document.querySelectorAll('button')).find(b =>
           isVisible(b) && /ngừng tạo câu trả lời|ngừng trả lời|stop response|stop generating/i.test((b.getAttribute('aria-label') || b.innerText || '').trim())
         );
-        const thinking = Array.from(document.querySelectorAll('model-response thinking-dots-animation, model-response .thinking-dots, mat-progress-bar')).find(isVisible);
+        const thinking = Array.from(document.querySelectorAll(${MODEL_BUSY_SEL_JSON} + ', model-response thinking-dots-animation, model-response .thinking-dots, mat-progress-bar')).find(isVisible);
         const planRunning = Boolean(planPill && /đang|running|in progress|working|thinking|executing|planning/i.test(planPill));
         const isGenerating = Boolean(stopBtn || thinking || planRunning);
 
-        const headerChips = Array.from(document.querySelectorAll('header button, button.computer-use-header-button, button.remy-plan-pill'))
+        const headerChips = Array.from(document.querySelectorAll('header button, ' + ${TASK_THREAD_SEL_JSON}))
           .filter(isVisible)
           .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim())
           .filter(t => t.length > 0 && t.length < 60);
@@ -2925,11 +2973,20 @@ class WorkerManager {
           for (const rem of clone.querySelectorAll('button, mat-icon, gem-icon, .thoughts-header, .response-footer, .actions-container, [aria-hidden="true"]')) {
             rem.remove();
           }
-          return (clone.innerText || '').replace(/\\n{3,}/g, '\\n\\n').trim();
+          // innerText on a detached node degrades to textContent and drops every line break, so render the
+          // clone off-screen (kept at the original width) before reading it.
+          clone.style.cssText = 'position:fixed;left:-100000px;top:0;pointer-events:none;width:' + Math.max(Math.round(root.getBoundingClientRect().width), 600) + 'px;';
+          document.body.appendChild(clone);
+          const text = clone.innerText || '';
+          clone.remove();
+          return text.replace(/[ \\t]+\\n/g, '\\n').replace(/\\n{3,}/g, '\\n\\n').trim();
         };
 
         const isRealGeneratedImage = (img) => {
-          if (!img || img.closest('gem-icon, mat-icon, .step-icon, .avatar, [class*="avatar"]')) return false;
+          if (!img) return false;
+          // The 2026 UI puts an "avatar" class on <body>, so ignore page-level ancestors when testing for icon/avatar wrappers
+          const iconWrap = img.closest('gem-icon, mat-icon, .step-icon, .avatar, [class*="avatar"]');
+          if (iconWrap && iconWrap !== document.body && iconWrap !== document.documentElement) return false;
           const src = img.src || '';
           if (!src || /gstatic\\.com\\/images\\/branding|productlogos|lh3\\.googleusercontent\\.com\\/a\\//i.test(src)) return false;
           return (img.naturalWidth >= 180 && img.naturalHeight >= 120) || (img.width >= 180 && img.height >= 120);
@@ -3005,12 +3062,19 @@ class WorkerManager {
             }
           });
         } else {
-          const nodes = Array.from(document.querySelectorAll('user-query, model-response'));
-          nodes.forEach((n, idx) => {
-            const role = n.tagName.toLowerCase() === 'user-query' ? 'user' : 'assistant';
-            const body = role === 'assistant' ? (n.querySelector('message-content .markdown, .markdown, message-content') || n) : (n.querySelector('.query-text') || n);
+          // Flat layout: a user turn shares its number with the first model turn that answers it
+          // (matches the Nth model response used by pull/read), extra model turns get the next numbers.
+          const nodes = Array.from(document.querySelectorAll(${USER_TURN_SEL_JSON} + ',' + ${MODEL_TURN_SEL_JSON}));
+          let modelCount = 0;
+          nodes.forEach((n) => {
+            const role = n.matches(${USER_TURN_SEL_JSON}) ? 'user' : 'assistant';
+            if (role === 'assistant') modelCount++;
+            const turnNum = role === 'assistant' ? modelCount : modelCount + 1;
+            const body = role === 'assistant'
+              ? (n.querySelector('[data-model-response-turn-id], message-content .markdown, .markdown, message-content') || n)
+              : (n.querySelector('[data-testid="user-prompt-content"], .query-text') || n);
             const media = role === 'assistant' ? collectMedia(n) : { images: 0, videos_count: 0, files_count: 0, videos: [], image_urls: [], attachments: [], image_download_buttons: 0, video_download_buttons: 0 };
-            turns.push({ turn: idx + 1, role, text: extractNodeText(body), ...media });
+            turns.push({ turn: turnNum, role, text: extractNodeText(body), ...media });
           });
         }
 
@@ -3304,11 +3368,12 @@ class WorkerManager {
         await wc
           .executeJavaScript(
             `(async () => {
-              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+              ${PAGE_TURN_HELPERS}
+              const c = getTurn(${turnNum - 1});
               if (!c) return;
               c.scrollIntoView({ block: 'start' });
               await new Promise(r => setTimeout(r, 600));
-              const mr = c.querySelector('model-response') || c;
+              const mr = modelOf(c);
               const children = Array.from(mr.querySelectorAll('video, .attachment-container, button[data-test-id="download-button"], button[aria-label*="Tải" i], button[aria-label*="Download" i]'));
               for (const el of children.slice(0, 6)) {
                 el.scrollIntoView({ block: 'center' });
@@ -3357,8 +3422,9 @@ class WorkerManager {
               wc,
               outDir,
               `(() => {
-                const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
-                const btns = c ? Array.from(c.querySelectorAll('model-response button[aria-label*="Tải video" i], model-response button[aria-label*="Download video" i]')) : [];
+                ${PAGE_TURN_HELPERS}
+                const c = getTurn(${turnNum - 1});
+                const btns = c ? Array.from(modelOf(c).querySelectorAll('button[aria-label*="Tải video" i], button[aria-label*="Download video" i]')) : [];
                 const b = btns[${vi}];
                 if (!b) return false;
                 b.scrollIntoView({ block: 'center' });
@@ -3384,8 +3450,9 @@ class WorkerManager {
               wc,
               outDir,
               `(() => {
-                const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
-                const btns = c ? Array.from(c.querySelectorAll('model-response button[aria-label*="Tải video" i], model-response button[aria-label*="Download video" i]')) : [];
+                ${PAGE_TURN_HELPERS}
+                const c = getTurn(${turnNum - 1});
+                const btns = c ? Array.from(modelOf(c).querySelectorAll('button[aria-label*="Tải video" i], button[aria-label*="Download video" i]')) : [];
                 const b = btns[${vi}];
                 if (!b) return false;
                 b.scrollIntoView({ block: 'center' });
@@ -3409,8 +3476,9 @@ class WorkerManager {
             wc,
             outDir,
             `(() => {
-              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
-              const btns = c ? Array.from(c.querySelectorAll('model-response button[data-test-id="download-button"], model-response button[aria-label*="Tải hình ảnh" i], model-response button[aria-label*="Download image" i], model-response button[aria-label*="Download full size" i]')) : [];
+              ${PAGE_TURN_HELPERS}
+              const c = getTurn(${turnNum - 1});
+              const btns = c ? Array.from(modelOf(c).querySelectorAll('button[data-test-id="download-button"], button[aria-label*="Tải hình ảnh" i], button[aria-label*="Download image" i], button[aria-label*="Download full size" i]')) : [];
               const b = btns[${bi}];
               if (!b) return false;
               b.scrollIntoView({ block: 'center' });
@@ -3430,7 +3498,9 @@ class WorkerManager {
         if (downloadedImgCount === 0 && Array.isArray(tObj.image_urls) && tObj.image_urls.length > 0) {
           for (let ii = 0; ii < tObj.image_urls.length; ii++) {
             const img = tObj.image_urls[ii];
-            const dest = uniquePath(`turn${turnNum}_image_${ii + 1}.png`);
+            // The 2026 UI exposes the real file name (e.g. ep23_thumb.jpg) as the <img> alt text
+            const altName = /^[^\\/:*?"<>|]+\.(png|jpe?g|webp|gif)$/i.test(img.alt || "") ? img.alt : "";
+            const dest = uniquePath(altName || `turn${turnNum}_image_${ii + 1}.png`);
             try {
               const saved = await this.saveMediaUrl(wc, img.src, dest);
               downloadedFiles.push({ turn: turnNum, kind: "image", ...saved });
@@ -3446,7 +3516,8 @@ class WorkerManager {
             wc,
             outDir,
             `(() => {
-              const c = document.querySelectorAll('div.conversation-container')[${turnNum - 1}];
+              ${PAGE_TURN_HELPERS}
+              const c = getTurn(${turnNum - 1});
               if (!c) return false;
               const isAttBtn = (btn) => {
                 const aria = (btn.getAttribute('aria-label') || '').trim();
@@ -3454,7 +3525,7 @@ class WorkerManager {
                 if (/tải mã xuống|download code|tải hình ảnh|download image|download full size|tải video|download video/i.test(aria)) return false;
                 return /^tải\\s+.+\\s+xuống$/i.test(aria) || /^download\\s+.+$/i.test(aria);
               };
-              const btns = Array.from(c.querySelectorAll('model-response button')).filter(isAttBtn);
+              const btns = Array.from(modelOf(c).querySelectorAll('button')).filter(isAttBtn);
               const b = btns[${ai}];
               if (!b) return false;
               b.scrollIntoView({ block: 'center' });

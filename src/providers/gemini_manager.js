@@ -716,6 +716,25 @@ class WorkerManager {
     throw new Error(`Timed out after ${timeoutMs}ms waiting for [${label}]`);
   }
 
+  // Close any open Base UI menu and wait until it has fully left the DOM (the close animation keeps it
+  // visible for a moment, which makes an immediate re-open look like "already open" and then vanish).
+  async _closeOpenMenus(webContents, timeoutMs = 2000) {
+    const deadline = Date.now() + timeoutMs;
+    const anyOpen = `Array.from(document.querySelectorAll('[role="menu"]')).some((m) => m.getBoundingClientRect().width > 0)`;
+    let escapes = 0;
+    while (Date.now() < deadline) {
+      const open = await webContents.executeJavaScript(anyOpen, true).catch(() => false);
+      if (!open) return true;
+      if (escapes < 3) {
+        webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+        webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+        escapes++;
+      }
+      await delay(250);
+    }
+    return false;
+  }
+
   async _tryPassiveSessionRefresh(win) {
     if (Date.now() - this.lastPassiveRefreshAt < 5 * 60 * 1000) return false;
     const ses = this.getSession();
@@ -1140,14 +1159,10 @@ class WorkerManager {
       return currentLabel;
     }
 
-    await webContents.executeJavaScript(`(${finder})?.click()`, true);
-
     // "auto" / "flash-lite" no longer appear in the 2026 model menu (Helium / Neon / Carbon only):
     // keep whichever model is currently selected instead of failing the whole request.
     const optionOptional = token === "auto" || token === "flash-lite";
-    const optionPicked = await this.waitForCondition(
-      webContents,
-      `(() => {
+    const pickScript = `(() => {
         const byId = document.querySelectorAll('[data-test-id="${testId}"]');
         if (byId.length > 0) {
           const el = byId[byId.length - 1];
@@ -1169,19 +1184,73 @@ class WorkerManager {
           return true;
         }
         return false;
-      })()`,
-      5000,
-      100,
-      `selectModel:option:${key}`
-    ).catch((err) => {
-      if (!optionOptional) throw err;
-      return false;
-    });
+      })()`;
+
+    // The menu is a toggle: clicking the trigger while a stale menu is still open would close it,
+    // and a click on a not-yet-hydrated trigger can be swallowed. Only click when it is collapsed,
+    // and retry the open → pick cycle a few times before giving up.
+    const maxAttempts = 3;
+    let optionPicked = false;
+    for (let attempt = 1; attempt <= maxAttempts && !optionPicked; attempt++) {
+      this.assertNotBlocked(webContents);
+      // aria-expanded can be stale (menu closed by a page re-render): trust only visible menu items.
+      const trigger = await webContents
+        .executeJavaScript(
+          `(async () => {
+            const b = (${finder});
+            if (!b) return null;
+            const menuVisible = () => Array.from(document.querySelectorAll('[role="menuitemradio"]')).some((e) => e.getBoundingClientRect().width > 0);
+            if (menuVisible()) return { open: true };
+            if (b.getAttribute('aria-expanded') === 'true') {
+              b.click();
+              await new Promise((r) => setTimeout(r, 250));
+            }
+            if (${attempt === 1}) b.click();
+            const r = b.getBoundingClientRect();
+            return { open: false, x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+          })()`,
+          true
+        )
+        .catch(() => null);
+      if (attempt > 1 && trigger && !trigger.open && trigger.x > 0 && trigger.y > 0) {
+        // Synthetic click did not open the menu earlier: fall back to a trusted pointer click.
+        await webContents.focus();
+        webContents.sendInputEvent({ type: "mouseMove", x: trigger.x, y: trigger.y });
+        await delay(60);
+        webContents.sendInputEvent({ type: "mouseDown", x: trigger.x, y: trigger.y, button: "left", clickCount: 1 });
+        webContents.sendInputEvent({ type: "mouseUp", x: trigger.x, y: trigger.y, button: "left", clickCount: 1 });
+      }
+      try {
+        optionPicked = await this.waitForCondition(
+          webContents,
+          pickScript,
+          attempt === maxAttempts ? 6000 : 3500,
+          100,
+          `selectModel:option:${key}`
+        );
+      } catch (err) {
+        if (attempt < maxAttempts) {
+          webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+          webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+          await delay(400);
+          continue;
+        }
+        if (!optionOptional) {
+          const menu = await webContents
+            .executeJavaScript(
+              `Array.from(document.querySelectorAll('[role="menuitemradio"]')).map(e => ({tid: e.getAttribute('data-test-id'), checked: e.getAttribute('aria-checked'), txt: (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 50)}))`,
+              true
+            )
+            .catch(() => []);
+          throw new Error(`${err instanceof Error ? err.message : err} | menu=${JSON.stringify(menu)}`);
+        }
+      }
+    }
     if (!optionPicked && optionOptional) {
       webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
       webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
     }
-    await delay(250);
+    await this._closeOpenMenus(webContents);
     return webContents
       .executeJavaScript(`((${finder})?.innerText || '').trim() || null`, true)
       .catch(() => null);
@@ -1220,6 +1289,8 @@ class WorkerManager {
 
     let picked = null;
     for (let attempt = 0; attempt < 2; attempt++) {
+      // Start from a fully closed menu (the model step may still be animating its menu away), then open it.
+      await this._closeOpenMenus(webContents);
       await webContents.executeJavaScript(`(${finder})?.click()`, true);
 
       const menuLabelsJson = JSON.stringify(EFFORT_MENU_LABELS);
@@ -1247,20 +1318,22 @@ class WorkerManager {
       webContents.sendInputEvent({ type: "mouseMove", x: subInfo.x, y: subInfo.y });
       await delay(400);
 
-      const opened = await webContents
-        .executeJavaScript(
-          `(() => {
-            const wanted = ${effortLabelsJson};
-            return Array.from(document.querySelectorAll('[role="menuitemradio"], gem-menu-item[role="menuitemradio"]'))
-              .some(el => {
-                const r = el.getBoundingClientRect();
-                const t = (el.innerText || '').trim().toLowerCase();
-                return r.width > 0 && r.height > 0 && wanted.some(w => t.startsWith(w) || t.includes('\\n' + w) || t.includes(w));
-              });
-          })()`,
-          true
-        )
-        .catch(() => false);
+      // The hover may need a moment to open the submenu; clicking the trigger too early would toggle it shut.
+      const opened = await this.waitForCondition(
+        webContents,
+        `(() => {
+          const wanted = ${effortLabelsJson};
+          return Array.from(document.querySelectorAll('[role="menuitemradio"], gem-menu-item[role="menuitemradio"]'))
+            .some(el => {
+              const r = el.getBoundingClientRect();
+              const t = (el.innerText || '').trim().toLowerCase();
+              return r.width > 0 && r.height > 0 && wanted.some(w => t.startsWith(w) || t.includes('\\n' + w) || t.includes(w));
+            });
+        })()`,
+        1500,
+        100,
+        "selectEffort:submenu_open"
+      ).catch(() => false);
 
       if (!opened) {
         webContents.sendInputEvent({ type: "mouseDown", x: subInfo.x, y: subInfo.y, button: "left", clickCount: 1 });
@@ -1268,7 +1341,9 @@ class WorkerManager {
         await delay(350);
       }
 
-      const optRect = await this.waitForCondition(
+      let optRect;
+      try {
+        optRect = await this.waitForCondition(
         webContents,
         `(() => {
           const wanted = ${effortLabelsJson};
@@ -1293,10 +1368,26 @@ class WorkerManager {
           }
           return null;
         })()`,
-        5000,
+        attempt === 0 ? 2500 : 5000,
         100,
         `selectEffort:option:${key}`
-      );
+        );
+      } catch (err) {
+        if (attempt === 0) {
+          // Submenu did not stay open: close everything and reopen from scratch.
+          webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
+          webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
+          await delay(400);
+          continue;
+        }
+        const diag = await webContents
+          .executeJavaScript(
+            `JSON.stringify({btn: ((${finder})?.innerText || '').replace(/\\s+/g, ' ').trim(), menus: Array.from(document.querySelectorAll('[role="menu"]')).map(m => ({w: Math.round(m.getBoundingClientRect().width), items: Array.from(m.querySelectorAll('[role^="menuitem"]')).map(e => (e.innerText || '').replace(/\\s+/g, ' ').trim().slice(0, 30) + '|' + e.getAttribute('aria-checked'))}))})`,
+            true
+          )
+          .catch(() => "");
+        throw new Error(`${err instanceof Error ? err.message : err} | diag=${diag}`);
+      }
       picked = optRect.label;
 
       // Also verify button label updated; if menu still open, use trusted pointer click
@@ -1312,9 +1403,7 @@ class WorkerManager {
         await delay(250);
       }
 
-      webContents.sendInputEvent({ type: "keyDown", keyCode: "Escape" });
-      webContents.sendInputEvent({ type: "keyUp", keyCode: "Escape" });
-      await delay(200);
+      await this._closeOpenMenus(webContents);
 
       // Post-click verification: check if button label/aria now matches requested effort!
       const verified = await webContents
@@ -2521,6 +2610,7 @@ class WorkerManager {
     this.assertNotBlocked(wc);
 
     let artifact = {};
+    let idleMeta;
     if (effMode === "image") {
       await this.waitForCondition(
         wc,
@@ -2546,7 +2636,6 @@ class WorkerManager {
       artifact = dlRes;
     } else {
       const prevResponseCount = (job && Number(job.prevResponseCount)) || 0;
-      let idleMeta;
       try {
         idleMeta = await this.waitGenerationIdle(wc, timeoutMs, effMode, prevResponseCount, { autoApprove: auto_approve !== false });
       } catch (err) {

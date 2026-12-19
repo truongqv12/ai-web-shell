@@ -3,6 +3,7 @@
 Unified, zero-dependency, lazy-load Windows Portable CLI & Electron shell for **Gemini Web (Ultra/Pro)** and **ChatGPT Web (GPT-6.2 + Projects)** — designed for AI coding agents (**Antigravity, Claude Code, Codex, Cursor**) with **0 ms MCP startup overhead**.
 
 ## Key Features
+- **1-Click Login via Real Chrome (`ai-cli login gemini|chatgpt [account] [--refresh]`)**: Opens your installed Chrome/Edge with a dedicated profile per account, you sign in normally (passkey/2FA OK), cookies are pulled via CDP and imported automatically — no Cookie-Editor export. `--refresh` re-syncs an expired session headless in seconds. Plus `capture start|stop` (redacted RPC + JS bundle recorder) and `selftest [--live]` (real end-to-end check per account).
 - **Multi-Account (`ai-cli accounts add|list|default|remove` + `--account <name>`)**: Run N Google (Gemini + AI Studio share the same Google profile) and N ChatGPT accounts side by side, each in its own isolated cookie partition, lazy-loaded (0 MB until used). Sessions remember which account they ran on, so `check` / `pull` / `fetch` auto-route back to it.
 - **1 Binary, 2 Providers (`persist:gemini` + `persist:chatgpt`)**: Lazy-load architecture (0 MB RAM for unused provider), 3-tier RAM hygiene, crash watchdogs, 2-hour keep-warm (`ai-cli warm all`).
 - **Auto Flagship Model + Max Thinking Effort**:

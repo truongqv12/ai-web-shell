@@ -118,6 +118,11 @@ function parseArgs(argv) {
     else if (a === "--label") opts.label = argv[++i];
     else if (a === "--purge") opts.purgeData = true;
     else if (a === "--no-show") opts.noShow = true;
+    else if (a === "--refresh") opts.refresh = true;
+    else if (a === "--create") opts.create = true;
+    else if (a === "--url") opts.url = argv[++i];
+    else if (a === "--no-bundles") opts.noBundles = true;
+    else if (a === "--live") opts.live = true;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
     else if (a === "--pack") opts.packPaths.push(argv[++i]);
     else if (a === "--compress") opts.compress = true;
@@ -309,6 +314,15 @@ Multi-Account (each account = isolated cookie profile; AI Studio shares the Goog
                                                    (default: account saved on the session > AI_GEMINI_ACCOUNT /
                                                     AI_CHATGPT_ACCOUNT env > provider default)
 
+Setup, Reverse-Engineering & Real Tests:
+  login <gemini|chatgpt> [name] [--refresh] [--create]
+                                                   1-click login via your REAL Chrome (dedicated profile per account);
+                                                   --refresh = re-sync cookies headless in ~3s, --create = add account too
+  <gemini|chatgpt|aistudio> capture start [--url u] [--no-bundles]
+  <gemini|chatgpt|aistudio> capture stop           Record API/RPC calls + JS bundles (secrets redacted) for analysis
+  selftest [--provider p] [--account a] [--live] [--out-md report.md]
+                                                   Real end-to-end check of every account (--live sends tiny prompts/TTS)
+
 Global Commands:
   status [--start]                                 Unified status of Gemini + ChatGPT + AI Studio TTS & total RAM
   warm [all|gemini|chatgpt|aistudio]               Start hidden daemon & pre-warm web pages ('all' = gemini + chatgpt)
@@ -452,6 +466,18 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "recycle":
       if (!(await isShellAlive())) return { ok: true, provider, recycled: false, reason: "Shell not running" };
       return call("POST", `${api}/recycle`, { recreate: Boolean(opts.recreate), reason: "cli_recycle" }, 20000);
+    case "capture": {
+      const sub = String(positional[0] || "start").toLowerCase();
+      await ensureShellRunning(true);
+      if (sub === "start") return call("POST", `${api}/capture/start`, { url: opts.url || "", save_bundles: !opts.noBundles }, 30000);
+      if (sub === "stop") return call("POST", `${api}/capture/stop`, {}, 60000);
+      throw new Error(`Usage: ai-cli ${provider} capture start [--url <url>] [--no-bundles] [--account x] | capture stop`);
+    }
+    case "login": {
+      await ensureShellRunning(true);
+      const tSec = Number(opts.timeoutSec || 300);
+      return httpJson("POST", "/login", { provider, account: opts.account || positional[0] || account, refresh: Boolean(opts.refresh), create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec }, (tSec + 60) * 1000);
+    }
     case "import-cookies": {
       const files = [...positional, ...opts.files].filter(Boolean);
       if (files.length === 0) throw new Error(`Usage: ai-cli ${provider} import-cookies <file1.txt|json> [file2 ...]`);
@@ -660,6 +686,113 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     default:
       throw new Error(`Unknown ${provider} command '${cmd}'. Run 'ai-cli --help'.`);
   }
+}
+
+/**
+ * Real end-to-end self test against the live sites (run on the machine where accounts are signed in).
+ * Default = cheap checks (login state per account). --live = also send tiny real prompts / TTS and time them.
+ */
+async function runSelfTest(opts) {
+  const t0 = Date.now();
+  const want = String(opts.provider || "all").toLowerCase();
+  const steps = [];
+  const step = async (name, fn, check = () => true) => {
+    const s = Date.now();
+    try {
+      const r = await fn();
+      const pass = Boolean(check(r));
+      steps.push({ name, ok: pass, ms: Date.now() - s, detail: pass ? undefined : summarize(r) });
+      return r;
+    } catch (err) {
+      steps.push({ name, ok: false, ms: Date.now() - s, error: err instanceof Error ? err.message : String(err) });
+      return null;
+    }
+  };
+  const summarize = (r) => {
+    if (!r || typeof r !== "object") return r;
+    const { ok, error, signed_in, blocked_reason, has_gemini_sid, has_session_token, session_durability, text, timed_out } = r;
+    return { ok, error, signed_in, blocked_reason, has_gemini_sid, has_session_token, session_durability, timed_out, text: typeof text === "string" ? text.slice(0, 200) : undefined };
+  };
+
+  await step("shell:start", () => ensureShellRunning(true).then(() => ({ ok: true })));
+  const acc = await step("accounts:list", () => httpJson("GET", "/accounts", null, 10000), (r) => r && r.ok);
+  const families = (acc && acc.families) || {};
+  const pick = (family) => {
+    const list = ((families[family] && families[family].accounts) || []).map((a) => a.name);
+    return opts.account ? list.filter((n) => n === String(opts.account).toLowerCase()) : list;
+  };
+
+  const tmpDir = path.join(DEFAULT_PACK_DIR, "..", "selftest");
+  fs.mkdirSync(tmpDir, { recursive: true });
+
+  for (const name of want === "all" || want === "gemini" || want === "aistudio" ? pick("google") : []) {
+    const q = `?account=${encodeURIComponent(name)}`;
+    if (want !== "aistudio") {
+      await step(`gemini@${name}:warm+login`, () => httpJson("POST", "/api/gemini/warm", { account: name }, 60000), (r) => r && r.ok !== false);
+      await step(`gemini@${name}:status`, () => httpJson("GET", `/api/gemini/health${q}`, null, 15000), (r) => r && r.signed_in && !r.blocked_reason);
+    }
+    if (opts.live) {
+      if (want !== "aistudio") {
+        await step(
+          `gemini@${name}:chat(PONG)`,
+          () => httpJson("POST", "/api/gemini/run", { account: name, prompt: "Reply with exactly one word: PONG", mode: "chat", model: "auto", effort: "", files: [], timeout_sec: 120 }, 300000),
+          (r) => r && /PONG/i.test(String(r.text || r.last_assistant_text || ""))
+        );
+        await step(
+          `gemini@${name}:tts-rpc`,
+          () => httpJson("POST", "/api/gemini/tts", { account: name, text: "Xin chào", lang: "vi-VN", format: "mp3", output_path: path.join(tmpDir, `gemini_${name}.mp3`) }, 60000),
+          (r) => r && r.ok !== false
+        );
+      }
+      if (want === "all" || want === "aistudio") {
+        await step(
+          `aistudio@${name}:tts`,
+          () => httpJson("POST", "/api/aistudio/tts", { account: name, text: "Xin chào", output_path: path.join(tmpDir, `aistudio_${name}.wav`), timeout_sec: 120 }, 240000),
+          (r) => r && r.ok !== false
+        );
+      }
+    }
+  }
+
+  for (const name of want === "all" || want === "chatgpt" ? pick("chatgpt") : []) {
+    const q = `?account=${encodeURIComponent(name)}`;
+    await step(`chatgpt@${name}:warm+login`, () => httpJson("POST", "/api/chatgpt/warm", { account: name }, 60000), (r) => r && r.ok !== false);
+    await step(`chatgpt@${name}:status`, () => httpJson("GET", `/api/chatgpt/health${q}`, null, 15000), (r) => r && r.signed_in && !r.blocked_reason);
+    await step(`chatgpt@${name}:hybrid-api(chats)`, () => httpJson("GET", `/api/chatgpt/chats${q}&limit=3`, null, 30000), (r) => r && r.ok !== false);
+    if (opts.live) {
+      await step(
+        `chatgpt@${name}:chat(PONG)`,
+        () => httpJson("POST", "/api/chatgpt/run", { account: name, prompt: "Reply with exactly one word: PONG", mode: "chat", model: "gpt-5.6-sol", effort: "instant", files: [], timeout_sec: 120 }, 300000),
+        (r) => r && /PONG/i.test(String(r.text || r.last_assistant_text || ""))
+      );
+    }
+  }
+
+  const passed = steps.filter((s) => s.ok).length;
+  const report = {
+    ok: passed === steps.length,
+    passed,
+    failed: steps.length - passed,
+    live: Boolean(opts.live),
+    total_ms: Date.now() - t0,
+    steps,
+  };
+  if (opts.outMd) {
+    const md = [
+      `# AI Web Shell selftest — ${new Date().toISOString()}`,
+      ``,
+      `**${passed}/${steps.length} passed** · live=${Boolean(opts.live)} · ${(report.total_ms / 1000).toFixed(1)}s`,
+      ``,
+      `| Step | Result | ms | Detail |`,
+      `| --- | --- | ---: | --- |`,
+      ...steps.map((s) => `| ${s.name} | ${s.ok ? "✅" : "❌"} | ${s.ms} | ${(s.error || (s.detail ? JSON.stringify(s.detail) : "")).replace(/\|/g, "/").slice(0, 300)} |`),
+    ].join("\n");
+    const abs = path.resolve(opts.outMd);
+    fs.mkdirSync(path.dirname(abs), { recursive: true });
+    fs.writeFileSync(abs, md + "\n", "utf-8");
+    report.saved_md_path = abs;
+  }
+  return report;
 }
 
 async function runAccountsCmd(positional, opts) {
@@ -954,6 +1087,16 @@ async function main() {
             (tSec + 120) * 1000
           );
         }
+        break;
+      }
+      case "login": {
+        const prov = String(positional[0] || opts.provider || "gemini").toLowerCase();
+        out = await runProviderCmd(prov, "login", positional.slice(1), { ...opts, account: opts.account || positional[1] || "" });
+        break;
+      }
+      case "selftest":
+      case "doctor": {
+        out = await runSelfTest(opts);
         break;
       }
       case "accounts":

@@ -94,6 +94,20 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 & $AI chatgpt project-add-files --project "ai_work" --pack .\src --compress
 ```
 
+## Login, Session Refresh, Capture & Real Self-Test
+```powershell
+& $AI login gemini                      # 1-click: opens REAL Chrome (own profile per account) → sign in → cookies auto-synced
+& $AI login gemini work --create        # create account 'work' + log it in
+& $AI login chatgpt alt --create
+& $AI login gemini work --refresh       # session expired? re-sync from the Chrome profile headless (~3s, no UI)
+& $AI selftest                          # login state of every account (cheap, no prompts)
+& $AI selftest --live --out-md .\selftest.md   # + tiny real prompts (PONG) & TTS with latency per account
+& $AI aistudio capture start            # record RPC + JS bundles (secrets redacted) while you use the window
+& $AI aistudio capture stop             # → outputs\captures\aistudio@main_<ts>\{summary.json,requests.json,bundles\}
+```
+- When a provider reports `AUTH_REQUIRED` / `signed_in: false`, run `login <provider> <account> --refresh` first; only fall back to interactive `login` if refresh fails.
+- Chrome/Edge/Brave is auto-detected (override with `AI_CHROME_PATH`).
+
 ## Multi-Account (`ai-cli accounts ...` + `--account`)
 Each account is an isolated cookie profile (Electron partition). Google accounts are shared by `gemini` **and** `aistudio` (same login → same Ultra entitlement); ChatGPT accounts are separate. Account `main` = legacy profile (`persist:gemini` / `persist:chatgpt`), so existing logins keep working. Extra accounts use 0 MB RAM until first called.
 ```powershell

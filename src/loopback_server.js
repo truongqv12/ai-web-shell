@@ -2,6 +2,16 @@ const http = require("node:http");
 const crypto = require("node:crypto");
 const fs = require("node:fs");
 const path = require("node:path");
+const { loginWithChrome } = require("./chrome_login");
+const { CaptureSession } = require("./capture");
+
+// Provider used to import cookies for each login family (AI Studio shares the Google/Gemini partition)
+const LOGIN_PROVIDER = { gemini: "gemini", aistudio: "gemini", google: "gemini", chatgpt: "chatgpt" };
+const CAPTURE_DEFAULT_URL = {
+  aistudio: "https://aistudio.google.com/prompts/new_chat",
+  gemini: "https://gemini.google.com/app",
+  chatgpt: "https://chatgpt.com/",
+};
 
 function readJsonBody(req) {
   return new Promise((resolve, reject) => {
@@ -37,7 +47,8 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function startLoopbackServer({ port, userDataDir, pool, registry, getUnifiedMemory, onQuit, onAccountsChanged = () => {} }) {
+function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, getUnifiedMemory, onQuit, onAccountsChanged = () => {} }) {
+  const captures = new Map(); // "provider@account" -> CaptureSession
   const tokenPath = path.join(userDataDir, "loopback.token");
   const token = crypto.randomBytes(24).toString("hex");
   fs.mkdirSync(userDataDir, { recursive: true });
@@ -155,6 +166,28 @@ function startLoopbackServer({ port, userDataDir, pool, registry, getUnifiedMemo
           return sendJson(res, 200, { ok: true, ...r });
         }
         return sendJson(res, 404, { ok: false, error: `Unknown accounts action: ${action}` });
+      }
+
+      // ==================== ONE-CLICK LOGIN VIA REAL CHROME ====================
+      if (req.method === "POST" && urlPath === "/login") {
+        const body = await readJsonBody(req);
+        const reqProvider = String(body.provider || "gemini").toLowerCase();
+        const provider = LOGIN_PROVIDER[reqProvider];
+        if (!provider) return sendJson(res, 400, { ok: false, error: `Unsupported login provider '${reqProvider}'` });
+        if (body.account && body.create) registry.add(provider, String(body.account), { label: body.label || "" });
+        const acc = registry.resolve(provider, String(body.account || ""));
+        const mgr = pool.get(provider, acc.name);
+        const result = await loginWithChrome({
+          family: acc.family,
+          account: acc.name,
+          userDataDir,
+          headless: Boolean(body.refresh),
+          timeoutSec: Number(body.timeout_sec || 300),
+          importCookies: (cookies) => mgr.importCookies(cookies, true),
+        });
+        registry.touch(provider, acc.name);
+        onAccountsChanged();
+        return sendJson(res, 200, { provider: reqProvider, ...result });
       }
 
       if (req.method === "POST" && urlPath === "/warm") {
@@ -282,6 +315,39 @@ function startLoopbackServer({ port, userDataDir, pool, registry, getUnifiedMemo
         const payload = Array.isArray(body) ? body : body.cookies ?? body.cookies_text ?? body;
         return sendJsonAcc(res, 200, await mgr.importCookies(payload, body.reload !== false));
       }
+      if (subPath === "/capture/start") {
+        const key = `${providerName}@${mgr.accountName}`;
+        if (captures.has(key)) return sendJsonAcc(res, 409, { ok: false, error: "Capture already running for this provider/account; stop it first" });
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+        const dir = path.join(outDir || path.join(userDataDir, "outputs"), "captures", `${providerName}@${mgr.accountName}_${stamp}`);
+        const win = mgr.ensureMainWindow({ show: true });
+        const cap = await new CaptureSession({
+          webContents: win.webContents,
+          outDir: dir,
+          provider: providerName,
+          account: mgr.accountName,
+          saveBundles: body.save_bundles !== false,
+        }).start();
+        captures.set(key, cap);
+        const target = body.url || CAPTURE_DEFAULT_URL[providerName];
+        // Reload after attaching so every JS bundle + bootstrap RPC is recorded
+        if (target) win.loadURL(target).catch(() => {});
+        return sendJsonAcc(res, 200, {
+          ok: true,
+          capturing: true,
+          out_dir: dir,
+          url: target,
+          next_step: `Use the opened window normally (send a chat, change model/thinking, open history...). Then run: ai-cli ${providerName} capture stop${mgr.accountName ? ` --account ${mgr.accountName}` : ""}`,
+        });
+      }
+      if (subPath === "/capture/stop") {
+        const key = `${providerName}@${mgr.accountName}`;
+        const cap = captures.get(key);
+        if (!cap) return sendJsonAcc(res, 404, { ok: false, error: "No capture running for this provider/account" });
+        captures.delete(key);
+        return sendJsonAcc(res, 200, await cap.stop());
+      }
+
       if (subPath === "/submit") {
         return sendJsonAcc(res, 200, await mgr.submitTask(body));
       }

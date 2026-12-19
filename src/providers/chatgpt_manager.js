@@ -1359,7 +1359,9 @@ class ChatGPTWorkerManager {
       ));
 
     const dbg = webContents.debugger;
-    dbg.attach("1.3");
+    // Capture sessions may already hold the debugger: share it instead of failing / detaching it
+    const dbgWasAttached = dbg.isAttached();
+    if (!dbgWasAttached) dbg.attach("1.3");
     try {
       const { root } = await dbg.sendCommand("DOM.getDocument", { depth: -1 });
       const { nodeId } = await dbg.sendCommand("DOM.querySelector", { nodeId: root.nodeId, selector });
@@ -1367,7 +1369,7 @@ class ChatGPTWorkerManager {
       await dbg.sendCommand("DOM.setFileInputFiles", { nodeId, files: resolved });
     } finally {
       try {
-        dbg.detach();
+        if (!dbgWasAttached) dbg.detach();
       } catch {}
     }
 

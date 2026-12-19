@@ -8,6 +8,7 @@ const { CHATGPT_HOME_URL } = require("./providers/chatgpt_selectors");
 const { startLoopbackServer } = require("./loopback_server");
 const { AccountRegistry, DEFAULT_ACCOUNT } = require("./account_registry");
 const { ProviderPool } = require("./provider_pool");
+const { loginWithChrome, findChromeExecutable } = require("./chrome_login");
 
 const LOOPBACK_PORT = Number(process.env.AI_SHELL_PORT || 19450);
 const DEFAULT_OUT_DIR =
@@ -153,6 +154,28 @@ if (!gotLock) {
     rebuildTrayMenu();
     return r;
   });
+  ipcMain.handle("shell:chrome-info", () => ({ chrome: findChromeExecutable() || "" }));
+  ipcMain.handle("shell:chrome-login", async (_e, provider, account, refresh) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const acc = registry.resolve(p, account || "");
+    const mgr = pool.get(p, acc.name);
+    const r = await loginWithChrome({
+      family: acc.family,
+      account: acc.name,
+      userDataDir: app.getPath("userData"),
+      headless: Boolean(refresh),
+      importCookies: (cookies) => mgr.importCookies(cookies, true),
+    });
+    registry.touch(p, acc.name);
+    return r;
+  });
+  ipcMain.handle("shell:account-status", async (_e, provider, account) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const mgr = pool.get(p, account || "");
+    const st = await mgr.getStatus().catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+    const { memory: _m, ...slim } = st || {};
+    return { account: mgr.accountName, ...slim };
+  });
   ipcMain.on("shell:close-sign-in", () => {
     if (signInWin && !signInWin.isDestroyed()) signInWin.close();
   });
@@ -218,6 +241,7 @@ if (!gotLock) {
     loopback = await startLoopbackServer({
       port: LOOPBACK_PORT,
       userDataDir: app.getPath("userData"),
+      outDir: DEFAULT_OUT_DIR,
       pool,
       registry,
       getUnifiedMemory: () => pool.get("gemini").getMemoryMetrics(),

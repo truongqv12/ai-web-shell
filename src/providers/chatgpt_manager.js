@@ -381,7 +381,7 @@ class ChatGPTWorkerManager {
       width: 1240,
       height: 860,
       show,
-      title: "ChatGPT Clean Shell",
+      title: this.windowTitle || "ChatGPT Clean Shell",
       webPreferences: {
         partition: this.partitionName,
         preload: path.join(__dirname, "..", "purge_preload.js"),

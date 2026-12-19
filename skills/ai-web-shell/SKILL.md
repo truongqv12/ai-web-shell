@@ -94,6 +94,23 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 & $AI chatgpt project-add-files --project "ai_work" --pack .\src --compress
 ```
 
+## Multi-Account (`ai-cli accounts ...` + `--account`)
+Each account is an isolated cookie profile (Electron partition). Google accounts are shared by `gemini` **and** `aistudio` (same login → same Ultra entitlement); ChatGPT accounts are separate. Account `main` = legacy profile (`persist:gemini` / `persist:chatgpt`), so existing logins keep working. Extra accounts use 0 MB RAM until first called.
+```powershell
+& $AI accounts                                      # list accounts (★ = default) + live instances
+& $AI accounts add gemini work --label "me@work.com" # create profile + open its window to sign in
+& $AI gemini import-cookies .\work_cookies.txt --account work   # or import cookies instead of signing in
+& $AI accounts add chatgpt alt                       # second ChatGPT account
+& $AI accounts default gemini work                   # change default Google account
+& $AI accounts remove gemini work --purge            # delete profile + wipe its cookies
+
+# Use a specific account on ANY command (run/submit/read/check/pull/tts/warm/purge...)
+& $AI gemini run "..." --account work
+& $AI tts "Xin chào" --provider aistudio -A work
+```
+- Account resolution: `--account` > account recorded on the session (tag / chat_url / job_id in `sessions.json`) > `AI_GEMINI_ACCOUNT` / `AI_CHATGPT_ACCOUNT` env > provider default. So `check ep07` / `pull ep07` / `fetch` automatically reuse the account the job was submitted on.
+- Every provider JSON response includes `"account": "<name>"`.
+
 ## Gemini Ultra (`ai-cli gemini ...`)
 
 | Goal | Command |

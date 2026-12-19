@@ -114,6 +114,10 @@ function parseArgs(argv) {
     else if (a === "--effort" || a === "-e") opts.effort = argv[++i];
     else if (a === "--project" || a === "-P") opts.project = argv[++i];
     else if (a === "--provider") opts.provider = argv[++i];
+    else if (a === "--account" || a === "-A") opts.account = argv[++i];
+    else if (a === "--label") opts.label = argv[++i];
+    else if (a === "--purge") opts.purgeData = true;
+    else if (a === "--no-show") opts.noShow = true;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
     else if (a === "--pack") opts.packPaths.push(argv[++i]);
     else if (a === "--compress") opts.compress = true;
@@ -221,6 +225,37 @@ function resolveChatTarget(rawTarget) {
   return (rec && rec.chat_url) || q;
 }
 
+const ACCOUNT_ENV = { gemini: "AI_GEMINI_ACCOUNT", aistudio: "AI_GEMINI_ACCOUNT", chatgpt: "AI_CHATGPT_ACCOUNT" };
+
+/**
+ * Account to use for a provider call:
+ *   --account flag > account recorded on the target session (tag/chat_url/job) > AI_GEMINI_ACCOUNT / AI_CHATGPT_ACCOUNT env > shell default.
+ * AI Studio shares Google accounts with Gemini.
+ */
+function resolveAccount(provider, opts, rawTarget = "") {
+  if (opts.account) return String(opts.account).trim().toLowerCase();
+  const q = String(rawTarget || "").trim();
+  if (q) {
+    const rec = findSession(q);
+    if (rec && rec.account && (rec.provider === provider || (provider !== "chatgpt" && rec.provider !== "chatgpt"))) return rec.account;
+  }
+  const env = process.env[ACCOUNT_ENV[provider] || ""];
+  return env ? String(env).trim().toLowerCase() : "";
+}
+
+function withAccountQuery(route, account) {
+  if (!account) return route;
+  return `${route}${route.includes("?") ? "&" : "?"}account=${encodeURIComponent(account)}`;
+}
+
+function rememberSessionAccount(provider, res, tag = "") {
+  if (!res || !res.account) return;
+  if (!res.job_id && !res.chat_url) return;
+  try {
+    upsertSession({ provider, job_id: res.job_id || undefined, chat_url: res.chat_url || undefined, account: res.account, tag: tag || undefined });
+  } catch {}
+}
+
 function maybeAutoAttachLongPrompt(prompt, files, { mode = "chat", inlinePrompt = false } = {}) {
   const isTextMode = mode === "chat" || mode === "search" || mode === "deep_research" || mode === "task" || mode === "computer";
   if (!prompt || !isTextMode || inlinePrompt) {
@@ -263,6 +298,16 @@ Usage:
   ai-cli gemini <cmd> [options]
   ai-cli chatgpt <cmd> [options]
   ai-cli tts [subcmd|text] [options]
+
+Multi-Account (each account = isolated cookie profile; AI Studio shares the Google/Gemini account):
+  accounts [list] [--provider gemini|chatgpt]      List accounts, default (★) and live instances
+  accounts add <gemini|chatgpt> <name> [--label x] Create account profile + open its window to sign in
+  accounts default <gemini|chatgpt> <name>         Set default account for the provider
+  accounts remove <gemini|chatgpt> <name> [--purge] Remove account ('--purge' wipes its cookies/storage)
+  accounts login <gemini|aistudio|chatgpt> <name>  Re-open the account window to (re)sign in
+  --account, -A <name>                             Use a specific account for ANY provider/tts command
+                                                   (default: account saved on the session > AI_GEMINI_ACCOUNT /
+                                                    AI_CHATGPT_ACCOUNT env > provider default)
 
 Global Commands:
   status [--start]                                 Unified status of Gemini + ChatGPT + AI Studio TTS & total RAM
@@ -369,29 +414,44 @@ function resolveDefaultModelAndEffort(provider, mode) {
 
 async function runProviderCmd(provider, cmd, positional, opts) {
   const api = `/api/${provider}`;
+  // For submit/run positional args are the prompt, so only an explicit --chat-url may pin the account.
+  const isPromptCmd = cmd === "run" || cmd === "submit";
+  const account = resolveAccount(
+    provider,
+    opts,
+    isPromptCmd ? opts.chatUrl || "" : opts.chatUrl || opts.jobId || positional[0] || opts.tag || ""
+  );
+  // Every provider call carries the selected account (JSON body for POST, ?account= for GET)
+  const call = (method, route, body = null, timeoutMs = 30000) =>
+    httpJson(
+      method,
+      method === "GET" ? withAccountQuery(route, account) : route,
+      body !== null && typeof body === "object" && !Array.isArray(body) && account ? { ...body, account } : body,
+      timeoutMs
+    );
   switch (cmd) {
     case "status":
       if (opts.autoStart) await ensureShellRunning(true);
       if (!(await isShellAlive())) return { running: false, provider, port: PORT };
-      return { running: true, provider, ...(await httpJson("GET", `${api}/health`, null, 5000)) };
+      return { running: true, provider, ...(await call("GET", `${api}/health`, null, 5000)) };
     case "warm":
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/warm`, {}, 45000);
+      return call("POST", `${api}/warm`, {}, 45000);
     case "show":
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/show`, {}, 10000);
+      return call("POST", `${api}/show`, {}, 10000);
     case "hide":
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/hide`, {}, 10000);
+      return call("POST", `${api}/hide`, {}, 10000);
     case "jobs":
       if (!(await isShellAlive())) return { ok: true, provider, jobs: [] };
-      return httpJson("GET", `${api}/jobs`, null, 5000);
+      return call("GET", `${api}/jobs`, null, 5000);
     case "purge":
       if (!(await isShellAlive())) return { ok: true, provider, purged: false, reason: "Shell not running" };
-      return httpJson("POST", `${api}/purge-memory`, { clear_http_cache: Boolean(opts.clearHttpCache), evict_renderer: Boolean(opts.evict) }, 15000);
+      return call("POST", `${api}/purge-memory`, { clear_http_cache: Boolean(opts.clearHttpCache), evict_renderer: Boolean(opts.evict) }, 15000);
     case "recycle":
       if (!(await isShellAlive())) return { ok: true, provider, recycled: false, reason: "Shell not running" };
-      return httpJson("POST", `${api}/recycle`, { recreate: Boolean(opts.recreate), reason: "cli_recycle" }, 20000);
+      return call("POST", `${api}/recycle`, { recreate: Boolean(opts.recreate), reason: "cli_recycle" }, 20000);
     case "import-cookies": {
       const files = [...positional, ...opts.files].filter(Boolean);
       if (files.length === 0) throw new Error(`Usage: ai-cli ${provider} import-cookies <file1.txt|json> [file2 ...]`);
@@ -400,7 +460,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       for (let i = 0; i < files.length; i++) {
         const fp = path.resolve(files[i]);
         const raw = fs.readFileSync(fp, "utf-8");
-        const r = await httpJson("POST", `${api}/import-cookies`, { cookies: raw, reload: i === files.length - 1 }, 35000);
+        const r = await call("POST", `${api}/import-cookies`, { cookies: raw, reload: i === files.length - 1 }, 35000);
         results.push({ file: path.basename(fp), ...r });
       }
       const last = results[results.length - 1];
@@ -419,11 +479,11 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "projects":
       if (provider !== "chatgpt") throw new Error("Projects are supported on 'chatgpt' provider");
       await ensureShellRunning(true);
-      return httpJson("GET", `${api}/projects`, null, 35000);
+      return call("GET", `${api}/projects`, null, 35000);
     case "chats": {
       await ensureShellRunning(true);
       const q = `?limit=${encodeURIComponent(opts.limit || 20)}&offset=${encodeURIComponent(opts.offset || 0)}`;
-      return httpJson("GET", `${api}/chats${q}`, null, 30000);
+      return call("GET", `${api}/chats${q}`, null, 30000);
     }
     case "read": {
       if (provider !== "chatgpt" && provider !== "gemini") throw new Error("Conversation read is supported on 'chatgpt' and 'gemini' providers");
@@ -431,7 +491,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       if (!rawTarget) throw new Error(`Usage: ai-cli ${provider} read <tag|chat_url|id> [--tag <name>] [--out-md file.md]`);
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      const res = await httpJson("POST", `${api}/read`, { chat_url: target, tag: opts.tag || "" }, 60000);
+      const res = await call("POST", `${api}/read`, { chat_url: target, tag: opts.tag || "" }, 60000);
       return maybeWriteOutMd(res, opts.outMd);
     }
     case "check": {
@@ -440,7 +500,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       if (!rawTarget) throw new Error("Usage: ai-cli gemini check <tag|chat_url|id> [--tag <name>] [--no-auto-approve]");
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      return httpJson(
+      return call(
         "POST",
         `${api}/check`,
         { chat_url: target, tag: opts.tag || "", auto_approve: opts.noAutoApprove ? false : true },
@@ -453,7 +513,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       if (!rawTarget) throw new Error("Usage: ai-cli gemini approve <tag|chat_url|id> [--tag <name>]");
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/approve`, { chat_url: target, tag: opts.tag || "" }, 60000);
+      return call("POST", `${api}/approve`, { chat_url: target, tag: opts.tag || "" }, 60000);
     }
     case "pull": {
       if (provider !== "gemini") throw new Error("Async task artifact pull is currently supported on 'gemini' provider");
@@ -461,7 +521,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       if (!rawTarget) throw new Error("Usage: ai-cli gemini pull <tag|chat_url|id> [--turn auto|last|all|<N>] [--out <dir>] [--out-md file.md] [--no-media] [--tag <name>]");
       const target = resolveChatTarget(rawTarget);
       await ensureShellRunning(true);
-      return httpJson(
+      return call(
         "POST",
         `${api}/pull`,
         {
@@ -480,14 +540,14 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const name = opts.project || positional.join(" ").trim();
       if (!name) throw new Error('Usage: ai-cli chatgpt project-create "<name>"');
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/project/create`, { name }, 35000);
+      return call("POST", `${api}/project/create`, { name }, 35000);
     }
     case "project-chats": {
       if (provider !== "chatgpt") throw new Error("Projects are supported on 'chatgpt' provider");
       const project = opts.project || positional.join(" ").trim();
       if (!project) throw new Error('Usage: ai-cli chatgpt project-chats --project "<name|url>"');
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/project/chats`, { project }, 40000);
+      return call("POST", `${api}/project/chats`, { project }, 40000);
     }
     case "project-instructions": {
       if (provider !== "chatgpt") throw new Error("Projects are supported on 'chatgpt' provider");
@@ -497,7 +557,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       if (opts.setFile) instructions = fs.readFileSync(path.resolve(opts.setFile), "utf-8");
       else if (typeof opts.setText === "string") instructions = opts.setText;
       await ensureShellRunning(true);
-      return httpJson("POST", `${api}/project/instructions`, { project, instructions }, 40000);
+      return call("POST", `${api}/project/instructions`, { project, instructions }, 40000);
     }
     case "project-add-files": {
       if (provider !== "chatgpt") throw new Error("Projects are supported on 'chatgpt' provider");
@@ -506,7 +566,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const files = [...packedFiles, ...positional.slice(opts.project ? 0 : 1).map((f) => path.resolve(f))];
       if (!project || files.length === 0) throw new Error('Usage: ai-cli chatgpt project-add-files --project "<name|url>" (--file <f> | --pack <path>)');
       await ensureShellRunning(true);
-      const res = await httpJson("POST", `${api}/project/add-files`, { project, files }, 90000);
+      const res = await call("POST", `${api}/project/add-files`, { project, files }, 90000);
       return packMeta ? { ...res, pack_meta: packMeta } : res;
     }
     case "submit": {
@@ -520,7 +580,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         inlinePrompt: Boolean(opts.inlinePrompt),
       });
       await ensureShellRunning(true);
-      const res = await httpJson(
+      const res = await call(
         "POST",
         `${api}/submit`,
         {
@@ -537,6 +597,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         },
         120000
       );
+      rememberSessionAccount(provider, res, opts.tag || "");
       let enriched = packMeta ? { ...res, pack_meta: packMeta } : res;
       if (autoAttachMeta) enriched = { ...enriched, prompt_auto_attached: autoAttachMeta };
       return enriched;
@@ -544,7 +605,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "collect": {
       const tSec = Number(opts.timeoutSec || (opts.mode === "deep_research" ? 600 : opts.mode === "video" ? 360 : 180));
       await ensureShellRunning(true);
-      const res = await httpJson(
+      const res = await call(
         "POST",
         `${api}/collect`,
         {
@@ -571,7 +632,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       });
       const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : 180));
       await ensureShellRunning(true);
-      const res = await httpJson(
+      const res = await call(
         "POST",
         opts.dryRun ? `${api}/submit` : `${api}/run`,
         {
@@ -591,6 +652,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         },
         (tSec + 180) * 1000
       );
+      if (!opts.dryRun) rememberSessionAccount(provider, res, opts.tag || "");
       let enriched = packMeta ? { ...res, pack_meta: packMeta } : res;
       if (autoAttachMeta) enriched = { ...enriched, prompt_auto_attached: autoAttachMeta };
       return maybeWriteOutMd(enriched, opts.outMd);
@@ -598,6 +660,37 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     default:
       throw new Error(`Unknown ${provider} command '${cmd}'. Run 'ai-cli --help'.`);
   }
+}
+
+async function runAccountsCmd(positional, opts) {
+  const sub = String(positional[0] || "list").toLowerCase();
+  const usage =
+    "Usage: ai-cli accounts [list] [--provider gemini|aistudio|chatgpt]\n" +
+    "       ai-cli accounts add <gemini|chatgpt> <name> [--label \"me@x.com\"] [--no-show]\n" +
+    "       ai-cli accounts default <gemini|chatgpt> <name>\n" +
+    "       ai-cli accounts remove <gemini|chatgpt> <name> [--purge]\n" +
+    "       ai-cli accounts login <gemini|aistudio|chatgpt> <name>";
+  await ensureShellRunning(true);
+  if (sub === "list" || sub === "ls") {
+    const prov = String(opts.provider || positional[1] || "all").toLowerCase();
+    return httpJson("GET", `/accounts?provider=${encodeURIComponent(prov)}`, null, 10000);
+  }
+  const provider = String(positional[1] || opts.provider || "").toLowerCase();
+  const name = String(positional[2] || opts.account || "");
+  if (!provider || !name) throw new Error(usage);
+  if (sub === "add") {
+    return httpJson("POST", "/accounts/add", { provider, name, label: opts.label || "", show: !opts.noShow }, 20000);
+  }
+  if (sub === "default" || sub === "use") {
+    return httpJson("POST", "/accounts/default", { provider, name }, 10000);
+  }
+  if (sub === "remove" || sub === "rm" || sub === "delete") {
+    return httpJson("POST", "/accounts/remove", { provider, name, purge_data: Boolean(opts.purgeData) }, 30000);
+  }
+  if (sub === "login" || sub === "show") {
+    return httpJson("POST", `/api/${provider}/show`, { account: name }, 10000);
+  }
+  throw new Error(usage);
 }
 
 async function main() {
@@ -636,7 +729,7 @@ async function main() {
       case "warm": {
         const target = (opts.provider || positional[0] || "all").toLowerCase();
         await ensureShellRunning(true);
-        out = await httpJson("POST", "/warm", { provider: target }, 60000);
+        out = await httpJson("POST", "/warm", { provider: target, account: opts.account || "" }, 60000);
         break;
       }
       case "pack": {
@@ -673,12 +766,13 @@ async function main() {
           else provider = "chatgpt";
         }
         const mode = opts.mode || (rec && rec.mode) || "chat";
+        const fetchAccount = opts.account || (rec && rec.account) || "";
         await ensureShellRunning(true);
 
         // Fast Hybrid API path for ChatGPT non-deep_research/non-image chats
         if (provider === "chatgpt" && mode !== "deep_research" && mode !== "image") {
           const readTarget = chatUrl || query;
-          const readRes = await httpJson("POST", "/api/chatgpt/read", { chat_url: readTarget }, 25000).catch(() => null);
+          const readRes = await httpJson("POST", "/api/chatgpt/read", { chat_url: readTarget, account: fetchAccount }, 25000).catch(() => null);
           if (readRes && readRes.ok && readRes.is_complete && readRes.last_assistant_text) {
             out = maybeWriteOutMd({ ...readRes, fetched_via: "hybrid_read" }, opts.outMd);
             break;
@@ -707,6 +801,7 @@ async function main() {
             mode,
             output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
             timeout_sec: tSec,
+            account: fetchAccount,
           },
           (tSec + 180) * 1000
         );
@@ -741,7 +836,7 @@ async function main() {
             if (opts.lang) qs.push(`lang=${encodeURIComponent(opts.lang)}`);
             if (opts.limit) qs.push(`limit=${encodeURIComponent(opts.limit)}`);
             const suffix = qs.length ? `?${qs.join("&")}` : "";
-            out = await httpJson("GET", `/api/aistudio/voices${suffix}`, null, opts.lang ? 60000 : 15000);
+            out = await httpJson("GET", withAccountQuery(`/api/aistudio/voices${suffix}`, resolveAccount("aistudio", opts)), null, opts.lang ? 60000 : 15000);
           } else if (prov === "chatgpt") {
             out = await httpJson("GET", "/api/chatgpt/voices", null, 25000);
           } else if (prov === "all") {
@@ -772,7 +867,8 @@ async function main() {
             cooldownSec: opts.cooldownSec,
             timeoutSec: tSec,
             allowApiKey: Boolean(opts.allowApiKey),
-            callProviderTts: (prov, payload) => httpJson("POST", `/api/${prov}/tts`, payload, (tSec + 120) * 1000),
+            callProviderTts: (prov, payload) =>
+              httpJson("POST", `/api/${prov}/tts`, { account: resolveAccount(prov, opts), ...payload }, (tSec + 120) * 1000),
           });
           break;
         }
@@ -824,6 +920,7 @@ async function main() {
               output_path: outputPath,
               timeout_sec: tSec,
               allow_api_key: Boolean(opts.allowApiKey),
+              account: resolveAccount("aistudio", opts),
             },
             (tSec + 120) * 1000
           );
@@ -836,6 +933,7 @@ async function main() {
               lang: opts.lang || "vi-VN",
               format: opts.format || (outputPath.toLowerCase().endsWith(".ogg") ? "ogg" : "mp3"),
               output_path: outputPath,
+              account: resolveAccount("gemini", opts),
             },
             60000
           );
@@ -851,10 +949,16 @@ async function main() {
               format: opts.format || (outputPath.toLowerCase().endsWith(".aac") ? "aac" : "mp3"),
               output_path: outputPath,
               timeout_sec: tSec,
+              account: resolveAccount("chatgpt", opts, opts.chatUrl || ""),
             },
             (tSec + 120) * 1000
           );
         }
+        break;
+      }
+      case "accounts":
+      case "account": {
+        out = await runAccountsCmd(positional, opts);
         break;
       }
       case "metrics":
@@ -863,7 +967,7 @@ async function main() {
       case "purge":
         out = !(await isShellAlive())
           ? { ok: true, purged: false, reason: "Shell not running" }
-          : await httpJson("POST", "/purge-memory", { provider: opts.provider || "all", clear_http_cache: Boolean(opts.clearHttpCache), evict_renderer: Boolean(opts.evict) }, 15000);
+          : await httpJson("POST", "/purge-memory", { provider: opts.provider || "all", account: opts.account || "", clear_http_cache: Boolean(opts.clearHttpCache), evict_renderer: Boolean(opts.evict) }, 15000);
         break;
       case "quit":
       case "shutdown":

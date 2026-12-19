@@ -173,7 +173,7 @@ class AIStudioTTSManager {
       width: 1360,
       height: 920,
       show,
-      title: "AI Studio TTS (Gemini 3.8 Flash TTS)",
+      title: this.windowTitle || "AI Studio TTS (Gemini 3.8 Flash TTS)",
       webPreferences: {
         partition: this.partitionName,
         preload: path.join(__dirname, "..", "purge_preload.js"),

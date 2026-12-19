@@ -441,7 +441,7 @@ class WorkerManager {
       width: 1180,
       height: 820,
       show,
-      title: "Gemini Clean Shell",
+      title: this.windowTitle || "Gemini Clean Shell",
       webPreferences: {
         partition: this.partitionName,
         preload: path.join(__dirname, "..", "purge_preload.js"),

@@ -20,6 +20,9 @@
     textarea { width: 100%; height: 150px; box-sizing: border-box; background: #121418; color: #eceff4; border: 1px solid #3b424e; border-radius: 8px; padding: 10px; font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
     .status { margin-top: 10px; font-size: 13px; min-height: 20px; }
     .ok { color: #7ee787; }
+    .acct { display: flex; gap: 8px; align-items: center; margin-bottom: 12px; font-size: 13px; color: #b6becb; }
+    select, input[type=text] { background: #121418; color: #eceff4; border: 1px solid #3b424e; border-radius: 8px; padding: 7px 9px; font-size: 13px; }
+    input[type=text] { width: 140px; }
     .err { color: #f87171; }
   </style>
 </head>
@@ -27,8 +30,15 @@
   <div class="card">
     <h2>AI Web Shell — Quản lý Phiên Đăng Nhập</h2>
     <div class="tabs">
-      <button class="tab active-gemini" id="tab-gemini">Gemini Ultra (persist:gemini)</button>
-      <button class="tab" id="tab-chatgpt">ChatGPT + Projects (persist:chatgpt)</button>
+      <button class="tab active-gemini" id="tab-gemini">Google (Gemini + AI Studio)</button>
+      <button class="tab" id="tab-chatgpt">ChatGPT + Projects</button>
+    </div>
+    <div class="acct">
+      <span>Tài khoản:</span>
+      <select id="acct-select"></select>
+      <input type="text" id="acct-new" placeholder="tên mới (vd: work)" />
+      <input type="text" id="acct-label" placeholder="ghi chú / email" />
+      <button class="secondary" id="btn-add-acct">+ Thêm</button>
     </div>
     <p id="hint"></p>
     <div class="row">
@@ -52,6 +62,27 @@
     const box = document.getElementById("box");
     const btnImp = document.getElementById("btn-import");
     const statusEl = document.getElementById("status");
+    const acctSel = document.getElementById("acct-select");
+    let accountsCache = null;
+    const familyOf = (p) => (p === "chatgpt" ? "chatgpt" : "google");
+    const currentAccount = () => acctSel.value || "";
+
+    async function loadAccounts(selectName) {
+      try {
+        accountsCache = await window.aiShellAuth.listAccounts();
+      } catch {
+        accountsCache = null;
+      }
+      const fam = accountsCache && accountsCache[familyOf(current)];
+      acctSel.innerHTML = "";
+      for (const a of (fam && fam.accounts) || [{ name: "main", is_default: true }]) {
+        const o = document.createElement("option");
+        o.value = a.name;
+        o.textContent = `${a.name}${a.label ? " — " + a.label : ""}${a.is_default ? " ★" : ""}`;
+        acctSel.appendChild(o);
+      }
+      acctSel.value = selectName || (fam && fam.default) || "main";
+    }
 
     function render() {
       tabG.className = current === "gemini" ? "tab active-gemini" : "tab";
@@ -63,10 +94,27 @@
           : "<b>ChatGPT + Projects:</b> Bạn có thể bấm <b>Mở cửa sổ trình duyệt trong app</b> để đăng nhập trực tiếp bằng Email/OTP (và xác minh Cloudflare nếu hiện), HOẶC nạp file cookie (<code>.txt</code> / <code>.json</code>) của <code>https://chatgpt.com</code> từ cửa sổ Ẩn danh.";
     }
     render();
+    loadAccounts();
 
-    tabG.onclick = () => { current = "gemini"; statusEl.textContent = ""; render(); };
-    tabC.onclick = () => { current = "chatgpt"; statusEl.textContent = ""; render(); };
-    document.getElementById("btn-show").onclick = () => window.aiShellAuth.showWindow(current);
+    tabG.onclick = () => { current = "gemini"; statusEl.textContent = ""; render(); loadAccounts(); };
+    tabC.onclick = () => { current = "chatgpt"; statusEl.textContent = ""; render(); loadAccounts(); };
+    document.getElementById("btn-add-acct").onclick = async () => {
+      const name = document.getElementById("acct-new").value.trim();
+      const label = document.getElementById("acct-label").value.trim();
+      if (!name) return;
+      try {
+        const r = await window.aiShellAuth.addAccount(current, name, label);
+        await loadAccounts(r.name);
+        document.getElementById("acct-new").value = "";
+        document.getElementById("acct-label").value = "";
+        statusEl.className = "status ok";
+        statusEl.textContent = r.created ? `Đã tạo tài khoản '${r.name}' (${r.partition}). Bấm "Mở cửa sổ" để đăng nhập hoặc nạp cookie.` : `Tài khoản '${r.name}' đã tồn tại.`;
+      } catch (err) {
+        statusEl.className = "status err";
+        statusEl.textContent = String(err.message || err);
+      }
+    };
+    document.getElementById("btn-show").onclick = () => window.aiShellAuth.showWindow(current, currentAccount());
     document.getElementById("btn-open").onclick = () => window.aiShellAuth.openExternal(current);
     document.getElementById("btn-close").onclick = () => window.aiShellAuth.closeDialog();
     document.getElementById("btn-file").onclick = () => document.getElementById("file-input").click();
@@ -76,9 +124,9 @@
     };
     btnImp.onclick = async () => {
       statusEl.className = "status";
-      statusEl.textContent = `Đang nạp cookie vào persist:${current}...`;
+      statusEl.textContent = `Đang nạp cookie vào ${current} [${currentAccount()}]...`;
       try {
-        const res = await window.aiShellAuth.importCookies(current, box.value);
+        const res = await window.aiShellAuth.importCookies(current, box.value, currentAccount());
         statusEl.className = res.signed_in ? "status ok" : "status err";
         const extra =
           current === "gemini"

@@ -95,7 +95,7 @@
       $("tab-gemini").className = current === "gemini" ? "on" : "";
       $("tab-chatgpt").className = current === "chatgpt" ? "on" : "";
       $("hint").innerHTML = hasChrome
-        ? "Bấm <b>Đăng nhập bằng Chrome</b>: mở Chrome thật với profile riêng cho tài khoản → đăng nhập như bình thường (passkey/2FA OK) → app tự lấy phiên &amp; đóng Chrome. Lần sau chỉ cần <b>Làm mới</b> (~3s, chạy ẩn)."
+        ? "Bấm <b>Đăng nhập bằng Chrome</b> = tự động hoá đúng trick <b>Ẩn danh + accounts.google.com/robots.txt</b>: Chrome thật mở với profile tạm → bạn đăng nhập (passkey/2FA OK) → app chụp toàn bộ cookie (kể cả LSID) → đóng Chrome <b>không đăng xuất</b> &amp; xoá profile tạm → phiên chỉ còn trong app, app tự gia hạn."
         : "<span class='err'>Không tìm thấy Chrome/Edge.</span> Cài Chrome hoặc đặt biến AI_CHROME_PATH; tạm thời dùng <b>Mở cửa sổ</b> hoặc nạp cookie thủ công.";
 
       const all = await api.listAccounts().catch(() => null);
@@ -114,7 +114,6 @@
           </div>
           <div class="actions">
             <button class="btn pri" data-act="login" ${hasChrome ? "" : "disabled"}>Đăng nhập bằng Chrome</button>
-            <button class="btn" data-act="refresh" ${hasChrome ? "" : "disabled"} title="Đồng bộ lại phiên từ profile Chrome (ẩn)">Làm mới</button>
             <button class="btn" data-act="show">Mở cửa sổ</button>
           </div>`;
         list.appendChild(el);
@@ -127,10 +126,10 @@
       if (action === "show") return api.showWindow(current, name);
       const buttons = document.querySelectorAll("button");
       buttons.forEach((b) => (b.disabled = true));
-      toast(action === "login" ? `Đang mở Chrome cho '${name}'… đăng nhập xong app sẽ tự đóng Chrome.` : `Đang làm mới phiên '${name}'…`, "muted");
+      toast(`Đang mở Chrome (profile tạm, như Ẩn danh) cho '${name}'… đăng nhập xong app tự chụp cookie qua robots.txt, đóng Chrome (không đăng xuất) và xoá profile tạm.`, "muted");
       try {
-        const r = await api.chromeLogin(current, name, action === "refresh");
-        toast(`✓ '${name}': đồng bộ ${r.cookies_synced} cookie trong ${(r.elapsed_ms / 1000).toFixed(1)}s${r.durable ? " (phiên bền, tự gia hạn)" : ""}.`, "ok");
+        const r = await api.chromeLogin(current, name);
+        toast(`✓ '${name}': đồng bộ ${r.cookies_synced} cookie trong ${(r.elapsed_ms / 1000).toFixed(1)}s${r.durable ? " (có LSID — phiên bền, app tự gia hạn)" : " ⚠ chưa có LSID, phiên có thể ngắn hạn"}.`, "ok");
       } catch (err) {
         toast(String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""), "err");
       } finally {

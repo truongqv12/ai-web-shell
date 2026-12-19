@@ -1,39 +1,45 @@
 /**
- * One-click login through the user's REAL Chrome/Edge (no cookie export, no extension).
+ * One-click login through the user's REAL Chrome/Edge — same philosophy as the manual
+ * "Incognito + accounts.google.com/robots.txt" cookie trick, just automated:
  *
- * Why: Google blocks sign-in inside embedded Electron windows ("This browser or app may not be secure")
- * and ChatGPT's Cloudflare challenge is flaky there. A real Chrome window passes both.
- *
- * Flow:
- *   1. Launch Chrome with a DEDICATED profile per account (<userData>/chrome-login/<family>-<account>)
+ *   1. Launch Chrome with a brand-new THROWAWAY profile (equivalent to an Incognito window)
  *      and --remote-debugging-port=0 (allowed for non-default profiles on Chrome 136+).
- *   2. User signs in normally (passkeys, 2FA, password manager all work).
- *   3. We poll cookies through CDP (Storage.getCookies) until the auth cookies appear,
- *      import them into the account's Electron partition, then close Chrome.
- *   4. The Chrome profile stays signed in, so later `ai-cli login ... --refresh` re-syncs
- *      fresh cookies in ~3s (optionally headless) whenever the shell session expires.
+ *   2. User signs in normally (passkeys, 2FA, password manager all work; no "insecure browser" block).
+ *   3. As soon as the auth cookies exist we:
+ *        - open https://accounts.google.com/robots.txt (static page: no JS, no cookie rotation) and
+ *          close every other tab, so nothing keeps rotating __Secure-1PSIDTS in Chrome,
+ *        - snapshot ALL cookies via CDP (incl. host-only __Host-1PLSID / LSID of accounts.google.com
+ *          that give the long-lived, self-rotating session),
+ *        - close Chrome WITHOUT signing out and DELETE the throwaway profile.
+ *   4. The cookies are imported into the account's Electron partition. From then on the session lives
+ *      ONLY inside the app (one holder => no rotation conflict) and the app keeps it alive itself via
+ *      the LSID passive refresh, exactly like the manual robots.txt import.
+ *
+ * Never reuse a persistent Chrome profile for this: two live holders of the same Google session
+ * rotate it independently and one of them gets signed out.
  */
 
 const fs = require("node:fs");
+const os = require("node:os");
 const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const FAMILY_CONFIG = {
   google: {
     startUrl: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp",
-    refreshUrl: "https://gemini.google.com/app",
-    // Signed-in once __Secure-1PSID exists on .google.com
+    // Static page on accounts.google.com: freezes the session in a quiet state before snapshot
+    quietUrl: "https://accounts.google.com/robots.txt",
     isSignedIn: (cookies) => cookies.some((c) => c.name === "__Secure-1PSID" && /(^|\.)google\.com$/.test(c.domain.replace(/^\./, ""))),
-    // Long-lived rotation needs the accounts.google.com LSID family too
+    // Long-lived rotation needs the accounts.google.com LSID family
     isDurable: (cookies) => cookies.some((c) => /^(__Host-1PLSID|__Host-3PLSID|LSID)$/.test(c.name)),
-    domainFilter: (d) => /(^|\.)(google\.com|youtube\.com|gstatic\.com|googleusercontent\.com)$/.test(d.replace(/^\./, "")),
+    domainFilter: (d) => /(^|\.)(google\.com|youtube\.com|googleusercontent\.com)$/.test(d.replace(/^\./, "")),
   },
   chatgpt: {
     startUrl: "https://chatgpt.com/auth/login",
-    refreshUrl: "https://chatgpt.com/",
+    quietUrl: "about:blank",
     isSignedIn: (cookies) => cookies.some((c) => c.name.startsWith("__Secure-next-auth.session-token")),
     isDurable: (cookies) => cookies.some((c) => c.name.startsWith("__Secure-next-auth.session-token")),
-    domainFilter: (d) => /(^|\.)(chatgpt\.com|openai\.com|auth\.openai\.com)$/.test(d.replace(/^\./, "")),
+    domainFilter: (d) => /(^|\.)(chatgpt\.com|openai\.com)$/.test(d.replace(/^\./, "")),
   },
 };
 
@@ -132,7 +138,7 @@ async function waitDevToolsPort(profileDir, child, timeoutMs = 20000) {
   const file = path.join(profileDir, "DevToolsActivePort");
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (child.exitCode !== null) throw new Error(`Chrome exited early (code ${child.exitCode}). Close other Chrome windows using this profile and retry.`);
+    if (child.exitCode !== null) throw new Error(`Chrome exited early (code ${child.exitCode}).`);
     try {
       const [port, wsPath] = fs.readFileSync(file, "utf-8").trim().split(/\r?\n/);
       if (port && wsPath) return `ws://127.0.0.1:${port}${wsPath}`;
@@ -159,47 +165,56 @@ function cdpToImportable(cookies) {
   }));
 }
 
+async function waitExit(child, ms) {
+  const deadline = Date.now() + ms;
+  while (child.exitCode === null && child.signalCode === null && Date.now() < deadline) await delay(100);
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+/** Freeze the session: open a static page, close all other tabs so no script keeps rotating cookies. */
+async function quietBrowser(cdp, quietUrl) {
+  const { targetId: quietId } = await cdp.send("Target.createTarget", { url: quietUrl }).catch(() => ({}));
+  const { targetInfos = [] } = await cdp.send("Target.getTargets").catch(() => ({}));
+  for (const t of targetInfos) {
+    if (t.type === "page" && t.targetId !== quietId) await cdp.send("Target.closeTarget", { targetId: t.targetId }).catch(() => {});
+  }
+  await delay(2000); // let robots.txt finish loading (pure static response)
+}
+
 /**
  * @param {object} p
  * @param {"google"|"chatgpt"} p.family
  * @param {string} p.account
- * @param {string} p.userDataDir  Electron userData dir (profiles are stored under it)
  * @param {(cookies: object[]) => Promise<object>} p.importCookies  imports into the Electron partition
- * @param {boolean} [p.headless]  refresh-only mode (profile must already be signed in)
  * @param {number} [p.timeoutSec]
  */
-async function loginWithChrome({ family, account, userDataDir, importCookies, headless = false, timeoutSec = 300 }) {
+async function loginWithChrome({ family, account, importCookies, timeoutSec = 300 }) {
   const cfg = FAMILY_CONFIG[family];
   if (!cfg) throw new Error(`Unsupported login family: ${family}`);
   const exe = findChromeExecutable();
   if (!exe) throw new Error("Chrome/Edge/Brave not found. Install Chrome or set AI_CHROME_PATH to chrome.exe");
 
-  const profileDir = path.join(userDataDir, "chrome-login", `${family}-${account}`);
-  fs.mkdirSync(profileDir, { recursive: true });
-  try {
-    fs.unlinkSync(path.join(profileDir, "DevToolsActivePort"));
-  } catch {}
-
+  // Throwaway profile (Incognito equivalent) — deleted right after the snapshot
+  const profileDir = fs.mkdtempSync(path.join(os.tmpdir(), `aiws-login-${family}-`));
   const args = [
     `--user-data-dir=${profileDir}`,
     "--remote-debugging-port=0",
-    "--remote-allow-origins=http://127.0.0.1",
     "--no-first-run",
     "--no-default-browser-check",
-    "--disable-features=ChromeWhatsNewUI",
-    `--window-size=520,760`,
+    "--disable-sync",
+    "--disable-features=ChromeWhatsNewUI,SigninInterceptBubble",
+    "--window-size=520,760",
+    cfg.startUrl,
   ];
-  if (headless) args.push("--headless=new");
-  args.push(headless ? cfg.refreshUrl : cfg.startUrl);
 
   const t0 = Date.now();
-  const child = spawn(exe, args, { stdio: "ignore", detached: false, windowsHide: headless });
+  const child = spawn(exe, args, { stdio: "ignore", detached: false });
   let cdp = null;
   try {
     const wsUrl = await waitDevToolsPort(profileDir, child);
     cdp = await new CdpClient(wsUrl).open();
 
-    const deadline = Date.now() + (headless ? Math.min(timeoutSec, 45) : timeoutSec) * 1000;
+    const deadline = Date.now() + timeoutSec * 1000;
     let cookies = [];
     let signedAt = 0;
     while (Date.now() < deadline) {
@@ -208,29 +223,39 @@ async function loginWithChrome({ family, account, userDataDir, importCookies, he
       cookies = (res.cookies || []).filter((c) => cfg.domainFilter(c.domain));
       if (cfg.isSignedIn(cookies)) {
         if (!signedAt) signedAt = Date.now();
-        // Give the site a few seconds to finish setting rotation/LSID cookies after redirect
-        if (cfg.isDurable(cookies) || Date.now() - signedAt > 8000) break;
+        // Wait for the post-login redirect chain to finish setting LSID / rotation cookies
+        if (cfg.isDurable(cookies) || Date.now() - signedAt > 10000) break;
       }
       await delay(1500);
     }
-    if (!cfg.isSignedIn(cookies)) {
-      throw new Error(headless ? "Chrome profile is not signed in (run login without --refresh first)" : "Timed out waiting for sign-in");
+    if (!cfg.isSignedIn(cookies)) throw new Error("Timed out waiting for sign-in");
+
+    await quietBrowser(cdp, cfg.quietUrl);
+    const snap = await cdp.send("Storage.getCookies", {}).catch(() => ({ cookies }));
+    const finalCookies = (snap.cookies || cookies).filter((c) => cfg.domainFilter(c.domain));
+
+    // Close Chrome (NO sign-out) BEFORE importing, so the app becomes the only holder of the session
+    await cdp.send("Browser.close", {}, 3000).catch(() => {});
+    cdp.close();
+    cdp = null;
+    if (!(await waitExit(child, 5000))) {
+      try {
+        child.kill();
+      } catch {}
+      await waitExit(child, 3000);
     }
-    // One last read after redirects settle
-    await delay(1500);
-    const final = await cdp.send("Storage.getCookies", {}).catch(() => ({ cookies }));
-    const finalCookies = (final.cookies || cookies).filter((c) => cfg.domainFilter(c.domain));
+
     const importRes = await importCookies(cdpToImportable(finalCookies));
+    const durable = cfg.isDurable(finalCookies);
     return {
       ok: Boolean(importRes && (importRes.signed_in ?? importRes.ok ?? true)),
       family,
       account,
       browser: path.basename(exe),
-      mode: headless ? "headless_refresh" : "interactive",
       cookies_synced: finalCookies.length,
-      durable: cfg.isDurable(finalCookies),
+      durable,
+      warning: durable ? undefined : "No accounts.google.com LSID cookie captured — session may be short-lived. Retry login and wait until Gemini fully loads.",
       elapsed_ms: Date.now() - t0,
-      chrome_profile: profileDir,
       import_result: importRes,
     };
   } finally {
@@ -238,13 +263,16 @@ async function loginWithChrome({ family, account, userDataDir, importCookies, he
       await cdp.send("Browser.close", {}, 3000).catch(() => {});
       cdp.close();
     }
-    setTimeout(() => {
-      if (child.exitCode === null) {
-        try {
-          child.kill();
-        } catch {}
-      }
-    }, 2500).unref?.();
+    if (child.exitCode === null) {
+      try {
+        child.kill();
+      } catch {}
+      await waitExit(child, 3000);
+    }
+    // Wipe the throwaway profile (Chrome may hold file locks briefly on Windows)
+    try {
+      fs.rmSync(profileDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 300 });
+    } catch {}
   }
 }
 

@@ -180,8 +180,6 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
         const result = await loginWithChrome({
           family: acc.family,
           account: acc.name,
-          userDataDir,
-          headless: Boolean(body.refresh),
           timeoutSec: Number(body.timeout_sec || 300),
           importCookies: (cookies) => mgr.importCookies(cookies, true),
         });

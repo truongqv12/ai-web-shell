@@ -155,15 +155,13 @@ if (!gotLock) {
     return r;
   });
   ipcMain.handle("shell:chrome-info", () => ({ chrome: findChromeExecutable() || "" }));
-  ipcMain.handle("shell:chrome-login", async (_e, provider, account, refresh) => {
+  ipcMain.handle("shell:chrome-login", async (_e, provider, account) => {
     const p = provider === "chatgpt" ? "chatgpt" : "gemini";
     const acc = registry.resolve(p, account || "");
     const mgr = pool.get(p, acc.name);
     const r = await loginWithChrome({
       family: acc.family,
       account: acc.name,
-      userDataDir: app.getPath("userData"),
-      headless: Boolean(refresh),
       importCookies: (cookies) => mgr.importCookies(cookies, true),
     });
     registry.touch(p, acc.name);

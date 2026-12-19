@@ -118,7 +118,6 @@ function parseArgs(argv) {
     else if (a === "--label") opts.label = argv[++i];
     else if (a === "--purge") opts.purgeData = true;
     else if (a === "--no-show") opts.noShow = true;
-    else if (a === "--refresh") opts.refresh = true;
     else if (a === "--create") opts.create = true;
     else if (a === "--url") opts.url = argv[++i];
     else if (a === "--no-bundles") opts.noBundles = true;
@@ -315,9 +314,9 @@ Multi-Account (each account = isolated cookie profile; AI Studio shares the Goog
                                                     AI_CHATGPT_ACCOUNT env > provider default)
 
 Setup, Reverse-Engineering & Real Tests:
-  login <gemini|chatgpt> [name] [--refresh] [--create]
-                                                   1-click login via your REAL Chrome (dedicated profile per account);
-                                                   --refresh = re-sync cookies headless in ~3s, --create = add account too
+  login <gemini|chatgpt> [name] [--create]       1-click login via your REAL Chrome in a throwaway (Incognito-like) profile:
+                                                   sign in -> robots.txt snapshot incl. LSID -> Chrome closed WITHOUT logout
+                                                   -> profile wiped -> session lives only in the app (--create = add account)
   <gemini|chatgpt|aistudio> capture start [--url u] [--no-bundles]
   <gemini|chatgpt|aistudio> capture stop           Record API/RPC calls + JS bundles (secrets redacted) for analysis
   selftest [--provider p] [--account a] [--live] [--out-md report.md]
@@ -476,7 +475,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     case "login": {
       await ensureShellRunning(true);
       const tSec = Number(opts.timeoutSec || 300);
-      return httpJson("POST", "/login", { provider, account: opts.account || positional[0] || account, refresh: Boolean(opts.refresh), create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec }, (tSec + 60) * 1000);
+      return httpJson("POST", "/login", { provider, account: opts.account || positional[0] || account, create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec }, (tSec + 60) * 1000);
     }
     case "import-cookies": {
       const files = [...positional, ...opts.files].filter(Boolean);

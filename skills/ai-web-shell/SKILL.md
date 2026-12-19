@@ -96,16 +96,15 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 
 ## Login, Session Refresh, Capture & Real Self-Test
 ```powershell
-& $AI login gemini                      # 1-click: opens REAL Chrome (own profile per account) → sign in → cookies auto-synced
+& $AI login gemini                      # 1-click Incognito+robots.txt trick: REAL Chrome (throwaway profile) → sign in → LSID snapshot → Chrome closed w/o logout → profile wiped
 & $AI login gemini work --create        # create account 'work' + log it in
 & $AI login chatgpt alt --create
-& $AI login gemini work --refresh       # session expired? re-sync from the Chrome profile headless (~3s, no UI)
 & $AI selftest                          # login state of every account (cheap, no prompts)
 & $AI selftest --live --out-md .\selftest.md   # + tiny real prompts (PONG) & TTS with latency per account
 & $AI aistudio capture start            # record RPC + JS bundles (secrets redacted) while you use the window
 & $AI aistudio capture stop             # → outputs\captures\aistudio@main_<ts>\{summary.json,requests.json,bundles\}
 ```
-- When a provider reports `AUTH_REQUIRED` / `signed_in: false`, run `login <provider> <account> --refresh` first; only fall back to interactive `login` if refresh fails.
+- The app is the ONLY holder of each session (no Chrome profile is kept), and keeps it alive itself via the accounts.google.com LSID passive refresh. If a provider still reports `AUTH_REQUIRED`, ask the user to run `login <provider> <account>` again — never sign out in the browser.
 - Chrome/Edge/Brave is auto-detected (override with `AI_CHROME_PATH`).
 
 ## Multi-Account (`ai-cli accounts ...` + `--account`)

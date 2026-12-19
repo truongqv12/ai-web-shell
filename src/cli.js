@@ -122,6 +122,9 @@ function parseArgs(argv) {
     else if (a === "--url") opts.url = argv[++i];
     else if (a === "--no-bundles") opts.noBundles = true;
     else if (a === "--live") opts.live = true;
+    else if (a === "--system") opts.system = argv[++i];
+    else if (a === "--grounding") opts.grounding = true;
+    else if (a === "--no-grounding") opts.grounding = false;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
     else if (a === "--pack") opts.packPaths.push(argv[++i]);
     else if (a === "--compress") opts.compress = true;
@@ -317,6 +320,9 @@ Setup, Reverse-Engineering & Real Tests:
   login <gemini|chatgpt> [name] [--create]       1-click login via your REAL Chrome in a throwaway (Incognito-like) profile:
                                                    sign in -> robots.txt snapshot incl. LSID -> Chrome closed WITHOUT logout
                                                    -> profile wiped -> session lives only in the app (--create = add account)
+  aistudio run "<prompt>" [--model neon|helium|hydrogen|gemini-4-neon] [--effort minimal|low|medium|high|xhigh]
+               [--system "..."] [--grounding|--no-grounding] [--chat-url u | -c]
+                                                   AI Studio Playground chat, no API key (Pro/Ultra subscription tier)
   <gemini|chatgpt|aistudio> capture start [--url u] [--no-bundles]
   <gemini|chatgpt|aistudio> capture stop           Record API/RPC calls + JS bundles (secrets redacted) for analysis
   selftest [--provider p] [--account a] [--live] [--out-md report.md]
@@ -395,6 +401,9 @@ Common Options for run / submit:
 }
 
 function resolveDefaultModelAndEffort(provider, mode) {
+  if (provider === "aistudio") {
+    return { model: process.env.AISTUDIO_DEFAULT_MODEL ?? "", effort: process.env.AISTUDIO_DEFAULT_EFFORT ?? "" };
+  }
   if (provider === "chatgpt") {
     if (mode === "image") {
       return {
@@ -653,7 +662,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const { files: packedFiles, packMeta } = prepareFilesWithPack(opts);
       const { prompt, files, autoAttachMeta } = maybeAutoAttachLongPrompt(rawPrompt, packedFiles, {
         mode,
-        inlinePrompt: Boolean(opts.inlinePrompt),
+        inlinePrompt: Boolean(opts.inlinePrompt) || provider === "aistudio",
       });
       const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : 180));
       await ensureShellRunning(true);
@@ -674,6 +683,8 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
           auto_approve: opts.noAutoApprove ? false : true,
+          system: opts.system || "",
+          grounding: opts.grounding === undefined ? null : opts.grounding,
         },
         (tSec + 180) * 1000
       );

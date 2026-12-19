@@ -946,9 +946,41 @@ class AIStudioTTSManager {
     });
   }
 
+  /** AI Studio Playground chat (no API key; Google AI Pro/Ultra accounts use subscription quota). */
+  get chat() {
+    if (!this._chat) {
+      const { AIStudioChat } = require("./aistudio_chat_manager");
+      this._chat = new AIStudioChat(this);
+    }
+    return this._chat;
+  }
+
+  async runTask(body = {}) {
+    if (body.dry_run) return { ok: true, provider: "aistudio", dry_run: true, would_send: { model: body.model || null, effort: body.effort || null } };
+    const mode = String(body.mode || "chat").toLowerCase();
+    if (mode !== "chat") throw new Error(`AI Studio supports mode 'chat' only (got '${mode}')`);
+    return this.chat.run({
+      prompt: body.prompt,
+      model: body.model,
+      effort: body.effort,
+      system: body.system || "",
+      grounding: body.grounding,
+      chat_url: body.chat_url || "",
+      continue_chat: Boolean(body.continue_chat),
+      timeout_sec: body.timeout_sec,
+      files: body.files || [],
+    });
+  }
+
+  async submitTask(body = {}) {
+    // AI Studio answers in one RPC; "submit" just runs synchronously.
+    return this.runTask(body);
+  }
+
   async disposeAll() {
     this.quitting = true;
     clearInterval(this._maintenanceTimer);
+    if (this._chat) await this._chat.dispose();
     await this.flushSession();
     if (this.mainWindow && !this.mainWindow.isDestroyed()) {
       try {

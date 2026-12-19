@@ -152,6 +152,22 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 - **Effort**: `high` / `max` (*Cao*, **default max for chat/deep_research**) | `medium` (*Trung bình*) | `low` (*Thấp*)
 - **Timing**: Video ~2–5 min (`--timeout 420`, auto-accepts *"Lời nhắc về việc tạo video"*); Deep Research ~10–35 min on `4 Carbon` (use `submit` → `collect`).
 
+## AI Studio Chat — no API key, uses Google AI Pro/Ultra quota (`ai-cli aistudio run ...`)
+
+| Goal | Command |
+| --- | --- |
+| Quick chat (fast model) | `& $AI aistudio run --model helium --effort low "Prompt"` |
+| Strong reasoning | `& $AI aistudio run --model hydrogen --effort high --prompt-file brief.txt` |
+| System instructions / grounding | `& $AI aistudio run --system "You are..." --grounding "Prompt"` *(or `--no-grounding`)* |
+| Follow-up in the same chat | `& $AI aistudio run -c "Follow-up"` or `--chat-url "<chat_url from previous result>"` |
+| Another Google account | `& $AI aistudio run --account work "Prompt"` |
+
+- **Models**: `neon` (gemini-4-neon) | `helium` (gemini-helium) | `hydrogen` (gemini-4-hydrogen) | `carbon` | any full id (`gemini-flash-latest`, ...). Empty = AI Studio default.
+- **Effort** (Thinking level): `minimal` | `low` | `medium` | `high` | `xhigh` — falls back to the nearest level a model supports (e.g. Neon has no Minimal → Low).
+- **Result JSON**: `text`, `usage` (prompt/output/thought tokens), `subscription_tier` (`TIER2` = request billed to the Google AI subscription, `billing: "google-ai-subscription"`), `chat_url`, `rpc_ms`.
+- **How it works**: the page submits `MakerSuiteService/GenerateContent` itself (keeps the per-request anti-abuse token valid); the shell reads the raw JSPB response via DevTools protocol → exact text, no DOM scraping. Typical: 3–10 s on helium/low, ~60 s on hydrogen/high.
+- Text only for now (`--file` not supported; long prompts are sent inline).
+
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 
 | Goal | Command |

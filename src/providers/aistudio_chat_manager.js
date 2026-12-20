@@ -143,6 +143,8 @@ class AIStudioChat {
     this.jobs = new Map();
     this._models = null;
     this._modelsAt = 0;
+    this._navGen = 0;
+    this._appliedSettings = null;
   }
 
   // ---------------------------------------------------------------- window / page helpers
@@ -341,7 +343,7 @@ class AIStudioChat {
     const wasAttached = dbg.isAttached();
     if (!wasAttached) dbg.attach("1.3");
     try {
-      const { root } = await this._cdp(dbg, "DOM.getDocument", { depth: -1 });
+      const { root } = await this._cdp(dbg, "DOM.getDocument", { depth: 0 });
       const { nodeId } = await this._cdp(dbg, "DOM.querySelector", { nodeId: root.nodeId, selector: sel });
       if (!nodeId) throw new AIStudioError("AISTUDIO_UI_CHANGED", `file input node not found for ${sel}`);
       await this._cdp(dbg, "DOM.setFileInputFiles", { nodeId, files: resolved });
@@ -390,18 +392,31 @@ class AIStudioChat {
     await this._cdp(dbg, "Network.enable", { maxResourceBufferSize: 64 * 1024 * 1024, maxTotalBufferSize: 128 * 1024 * 1024 });
     const pending = new Map();
     let onMsg;
+    let onGone;
+    let onDetach;
     let watchdog = null;
     let timer = null;
+    const urlMatches = (rawUrl) => {
+      try {
+        return new URL(String(rawUrl || "")).pathname.endsWith(rpcSuffix);
+      } catch {
+        return String(rawUrl || "").endsWith(rpcSuffix);
+      }
+    };
     const done = new Promise((resolve, reject) => {
       timer = setTimeout(
         () => reject(new AIStudioError("AISTUDIO_RPC_TIMEOUT", `no ${rpcSuffix.split("/").pop()} response after ${Math.round(timeoutMs / 1000)}s`, { retryable: pending.size === 0 })),
         timeoutMs
       );
+      onGone = () => reject(new AIStudioError("AISTUDIO_PAGE_UNRESPONSIVE", "renderer exited during RPC", { retryable: true }));
+      onDetach = () => reject(new AIStudioError("AISTUDIO_PAGE_UNRESPONSIVE", "CDP debugger detached during RPC", { retryable: true }));
+      wc.once("render-process-gone", onGone);
+      dbg.once("detach", onDetach);
       onMsg = async (_e, method, params) => {
         try {
           if (method === "Network.requestWillBeSent") {
             const r = params.request || {};
-            if (r.method === "POST" && String(r.url || "").endsWith(rpcSuffix)) pending.set(params.requestId, { headers: r.headers || {}, t0: Date.now() });
+            if (r.method === "POST" && urlMatches(r.url)) pending.set(params.requestId, { headers: r.headers || {}, t0: Date.now() });
           } else if (method === "Network.responseReceived" && pending.has(params.requestId)) {
             pending.get(params.requestId).status = params.response?.status;
           } else if (method === "Network.loadingFinished" && pending.has(params.requestId)) {
@@ -409,7 +424,10 @@ class AIStudioChat {
             const body = await this._cdp(dbg, "Network.getResponseBody", { requestId: params.requestId }, 30000);
             resolve({ ...meta, body: body.base64Encoded ? Buffer.from(body.body, "base64").toString("utf-8") : body.body });
           } else if (method === "Network.loadingFailed" && pending.has(params.requestId)) {
-            reject(new AIStudioError("AISTUDIO_RPC_FAILED", params.errorText || "loading failed", { retryable: true }));
+            pending.delete(params.requestId);
+            if (pending.size === 0) {
+              reject(new AIStudioError("AISTUDIO_RPC_FAILED", params.errorText || "loading failed", { retryable: true }));
+            }
           }
         } catch (err) {
           reject(err);
@@ -426,6 +444,8 @@ class AIStudioChat {
       clearTimeout(timer);
       if (watchdog) clearTimeout(watchdog);
       dbg.removeListener("message", onMsg);
+      if (onGone) wc.removeListener("render-process-gone", onGone);
+      if (onDetach) dbg.removeListener("detach", onDetach);
       if (!wasAttached) {
         try {
           dbg.detach();
@@ -441,19 +461,35 @@ class AIStudioChat {
     const win = this._window();
     const wc = win.webContents;
     const cur = wc.getURL();
+    const navGen = ++this._navGen;
 
     // Where to send: explicit chat_url > continue current/last chat > fresh chat with the model preselected.
     let target = NEW_CHAT_URL + (modelId ? `?model=${encodeURIComponent(modelId)}` : "");
-    const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || "" : "");
+    const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || this._lastChatUrl || "" : "");
     if (continueUrl) target = continueUrl;
     const onTarget = continueUrl ? cur.replace(/\/$/, "") === continueUrl.replace(/\/$/, "") : false;
-    const keepCurrent = attemptNo === 0 && ((opts.continue_chat && !opts.chat_url && /aistudio\.google\.com\/prompts\//.test(cur)) || onTarget);
-    if (!keepCurrent) await this._load(wc, target);
+    const keepCurrent =
+      attemptNo === 0 &&
+      ((opts.continue_chat && !opts.chat_url && /aistudio\.google\.com\/prompts\/(?!new_chat)/.test(cur)) || onTarget);
+    if (!keepCurrent) {
+      this._appliedSettings = null;
+      await this._load(wc, target);
+    }
 
     const settings = {};
-    if (effort) settings.thinking = await this._setThinking(wc, EFFORT_LABELS[String(effort).toLowerCase()] || String(effort)).catch((e) => ({ ok: false, reason: e.message }));
-    if (grounding !== null && grounding !== undefined && grounding !== "") settings.grounding = await this._setGrounding(wc, Boolean(grounding)).catch((e) => ({ ok: false, reason: e.message }));
-    if (system) settings.system = await this._setSystem(wc, String(system)).catch((e) => ({ ok: false, reason: e.message }));
+    const wantEffort = effort ? EFFORT_LABELS[String(effort).toLowerCase()] || String(effort) : "";
+    const wantGrounding = grounding !== null && grounding !== undefined && grounding !== "" ? Boolean(grounding) : null;
+    const prev = keepCurrent ? this._appliedSettings : null;
+
+    if (wantEffort && (!prev || prev.effort !== wantEffort)) {
+      settings.thinking = await this._setThinking(wc, wantEffort).catch((e) => ({ ok: false, reason: e.message }));
+    }
+    if (wantGrounding !== null && (!prev || prev.grounding !== wantGrounding)) {
+      settings.grounding = await this._setGrounding(wc, wantGrounding).catch((e) => ({ ok: false, reason: e.message }));
+    }
+    if (system && !keepCurrent) {
+      settings.system = await this._setSystem(wc, String(system)).catch((e) => ({ ok: false, reason: e.message }));
+    }
     if (files.length) settings.files = await this._attachFiles(wc, files);
 
     const submit = async (isRetry) => {
@@ -505,12 +541,17 @@ class AIStudioChat {
       throw new AIStudioError("AISTUDIO_EMPTY_RESPONSE", `${alert || "no text"} (raw: ${body.slice(0, 200)})`, { retryable: true });
     }
 
-    // Prompt is saved after the answer (CreatePrompt → /prompts/<id>); with files this can take ~10 s.
+    // Prompt is saved asynchronously after GenerateContent (CreatePrompt -> /prompts/<id>).
+    // Wait briefly (1.2s max) so fast saves return chat_url immediately; otherwise _watchChatUrl updates asynchronously.
     let chatUrl = wc.getURL();
-    for (let i = 0; i < 50 && /new_chat/.test(chatUrl); i++) {
+    for (let i = 0; i < 6 && /new_chat/.test(chatUrl); i++) {
       await delay(200);
       chatUrl = wc.getURL();
     }
+    this._appliedSettings = {
+      effort: wantEffort || (prev ? prev.effort : ""),
+      grounding: wantGrounding !== null ? wantGrounding : prev ? prev.grounding : null,
+    };
     const h = cap.headers || {};
     const tier = h["X-AIStudio-G1-Tier"] || h["x-aistudio-g1-tier"] || null;
     return {
@@ -521,6 +562,7 @@ class AIStudioChat {
       subscription_tier: tier,
       billing: tier ? "google-ai-subscription" : "free-tier",
       chat_url: /new_chat/.test(chatUrl) ? null : chatUrl,
+      nav_gen: navGen,
       settings,
       rpc_ms: Date.now() - tSubmit,
     };
@@ -544,8 +586,9 @@ class AIStudioChat {
       retries: Math.max(0, Math.min(5, Number(input.retries ?? 2))),
       rpcTimeoutMs: Math.max(30, Number(input.rpc_timeout_sec || 900)) * 1000,
       tag: input.tag || "",
+      onLateChatUrl: typeof input.onLateChatUrl === "function" ? input.onLateChatUrl : null,
     };
-    const job = { id: crypto.randomUUID(), status: "queued", phase: "queued", attempts: [], createdAt: Date.now(), model: opts.modelId || null, chatUrl: this._lastChatUrl || "" };
+    const job = { id: crypto.randomUUID(), status: "queued", phase: "queued", attempts: [], createdAt: Date.now(), model: opts.modelId || null, chatUrl: "" };
     this.jobs.set(job.id, job);
     this._pruneJobs();
 
@@ -565,7 +608,7 @@ class AIStudioChat {
             job.status = "done";
             job.result = result;
             upsertSession({ job_id: job.id, provider: "aistudio", mode: "chat", chat_url: r.chat_url || undefined, status: "completed", tag: opts.tag || undefined, account: this.owner.accountName });
-            if (!r.chat_url) this._watchChatUrl(job, opts);
+            if (!r.chat_url) this._watchChatUrl(job, opts, r.nav_gen);
             return result;
           } catch (err) {
             const e = err instanceof AIStudioError ? err : new AIStudioError("AISTUDIO_ERROR", err?.message || String(err), { retryable: true });
@@ -594,24 +637,29 @@ class AIStudioChat {
     return { ok: true, provider: "aistudio", job_id: job.id, status: job.status, model: job.model, resume_hint: `ai-cli aistudio collect --job-id ${job.id}` };
   }
 
-  /** Late save: keep watching for /prompts/<id> for 60 s so read/continue still work. */
-  _watchChatUrl(job, opts) {
+  /** Late save: keep watching for /prompts/<id> for 60 s so read/continue still work (guarded by navGen). */
+  _watchChatUrl(job, opts, navGen) {
     const wc = this.chatWindow && !this.chatWindow.isDestroyed() ? this.chatWindow.webContents : null;
     if (!wc) return;
     const end = Date.now() + 60_000;
     const tick = () => {
-      if (wc.isDestroyed() || Date.now() > end) return;
+      if (wc.isDestroyed() || Date.now() > end || this._navGen !== navGen) return;
       const u = wc.getURL();
       if (/aistudio\.google\.com\/prompts\/(?!new_chat)/.test(u)) {
         job.chatUrl = u;
         if (job.result) job.result.chat_url = u;
         this._lastChatUrl = u;
         upsertSession({ job_id: job.id, provider: "aistudio", mode: "chat", chat_url: u, status: "completed", tag: opts.tag || undefined, account: this.owner.accountName });
+        if (opts.onLateChatUrl) {
+          try {
+            opts.onLateChatUrl(u);
+          } catch {}
+        }
         return;
       }
-      setTimeout(tick, 500);
+      setTimeout(tick, 400);
     };
-    setTimeout(tick, 500);
+    setTimeout(tick, 400);
   }
 
   /** Wait for a job (default 180 s). On timeout the job keeps running: { timed_out, status: "in_progress" }. */

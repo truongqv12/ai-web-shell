@@ -308,7 +308,9 @@ function printHelp() {
 Usage:
   ai-cli <global-cmd> [options]
   ai-cli gemini <cmd> [options]
+  ai-cli aistudio <cmd> [options]
   ai-cli chatgpt <cmd> [options]
+  ai-cli openai <status|start|stop|key|autostart|fallback>
   ai-cli tts [subcmd|text] [options]
 
 Multi-Account (each account = isolated cookie profile; AI Studio shares the Google/Gemini account):
@@ -644,7 +646,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const { files: packedFiles, packMeta } = prepareFilesWithPack(opts);
       const { prompt, files, autoAttachMeta } = maybeAutoAttachLongPrompt(rawPrompt, packedFiles, {
         mode,
-        inlinePrompt: Boolean(opts.inlinePrompt),
+        inlinePrompt: Boolean(opts.inlinePrompt) || provider === "aistudio",
       });
       await ensureShellRunning(true);
       const res = await call(

@@ -39,8 +39,7 @@ const BUILTIN = Object.freeze({
   errorText: [".mat-mdc-snack-bar-container", "[role=alert]", "ms-callout", ".error-message"],
 });
 
-let cache = null;
-let cacheAt = 0;
+const cache = new Map();
 
 function overridePath() {
   try {
@@ -53,7 +52,8 @@ function overridePath() {
 
 /** Selector table with user overrides prepended (re-read at most every 10 s). */
 function getSelectors(provider = "aistudio") {
-  if (cache && Date.now() - cacheAt < 10_000) return cache;
+  const hit = cache.get(provider);
+  if (hit && Date.now() - hit.at < 10_000) return hit.data;
   const merged = {};
   let overrides = {};
   const p = overridePath();
@@ -66,8 +66,7 @@ function getSelectors(provider = "aistudio") {
     const extra = Array.isArray(overrides[k]) ? overrides[k] : typeof overrides[k] === "string" ? [overrides[k]] : [];
     merged[k] = [...extra, ...v];
   }
-  cache = merged;
-  cacheAt = Date.now();
+  cache.set(provider, { data: merged, at: Date.now() });
   return merged;
 }
 

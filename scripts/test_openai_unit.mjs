@@ -86,9 +86,22 @@ await test("parseToolCalls: single, parallel, fenced, nested code, unclosed & ma
   assert.equal(r2.tool_calls[1].function.name, "write_file");
   assert.ok(JSON.parse(r2.tool_calls[1].function.arguments).content.includes("function f()"));
 
-  // Unclosed tag fallback
-  const r3 = oai.parseToolCalls('<tool_call>{"name":"read_file","arguments":{"path":"c.js"}}', tools);
+  // Unclosed tag fallback — must NOT swallow trailing prose!
+  const r3 = oai.parseToolCalls('<tool_call>{"name":"read_file","arguments":{"path":"c.js"}} Trailing note.', tools);
   assert.equal(r3.tool_calls.length, 1);
+  assert.equal(r3.content, "Trailing note.");
+
+  // Embedded literal </tool_call> inside a JSON string value (e.g. agent editing openai_compat.js)
+  const rEmbed = oai.parseToolCalls(
+    '<tool_call>{"name":"write_file","arguments":{"path":"x.js","content":"const tag = \\"</tool_call>\\";"}}</tool_call>',
+    tools
+  );
+  assert.equal(rEmbed.tool_calls.length, 1);
+  assert.equal(JSON.parse(rEmbed.tool_calls[0].function.arguments).content, 'const tag = "</tool_call>";');
+
+  // parallelToolCalls: false enforces at most 1 call
+  const rSingle = oai.parseToolCalls(raw2, tools, { parallelToolCalls: false });
+  assert.equal(rSingle.tool_calls.length, 1);
 
   // Completely broken JSON should NOT crash
   const r4 = oai.parseToolCalls("<tool_call>{not valid json at all</tool_call>", tools);
@@ -410,6 +423,130 @@ try {
 
     delete mockBehavior.byAccount.main;
     delete mockBehavior.byAccount.acc2;
+  });
+
+  await test("HTTP: tool-loop Round 2 (tool_choice required -> auto) hits Prefix Reuse", async () => {
+    // Use a fresh router so cooldowns from previous test don't interfere
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit2-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp2, pool, registry, readJsonBody, port: 0 });
+    const k2 = rtr.store.ensureKey();
+    const srv2 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv2.listen(0, "127.0.0.1", res));
+    const p2 = srv2.address().port;
+    const post2 = async (body) => {
+      const res = await fetch(`http://127.0.0.1:${p2}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${k2}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, headers: res.headers, json: await res.json() };
+    };
+    try {
+      const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }];
+      mockBehavior.byAccount.main = async () => ({
+        ok: true,
+        text: '<tool_call>{"name":"ping","arguments":{"x":1}}</tool_call>',
+        usage: { prompt_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        chat_url: "https://aistudio.google.com/prompts/tool-reuse-1",
+      });
+      const r1 = await post2({ model: "aistudio/helium", tools, tool_choice: "required", messages: [{ role: "user", content: "ping" }] });
+      assert.equal(r1.status, 200);
+      const tc = r1.json.choices[0].message.tool_calls[0];
+
+      mockBehavior.byAccount.main = async (input) => {
+        assert.equal(input.continue_chat, true, "Round 2 must reuse chat");
+        return { ok: true, text: "DONE", usage: { prompt_tokens: 20, output_tokens: 2, total_tokens: 22 }, chat_url: input.chat_url };
+      };
+      const r2 = await post2({
+        model: "aistudio/helium",
+        tools,
+        tool_choice: "auto",
+        messages: [
+          { role: "user", content: "ping" },
+          r1.json.choices[0].message,
+          { role: "tool", tool_call_id: tc.id, name: "ping", content: "pong" },
+        ],
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("x-aiws-reused"), "true");
+
+      // Prefix-reuse returning { ok: false, error_code: "QUOTA_EXHAUSTED" } must rotate to acc2 without retrying main
+      let mainCalls = 0;
+      mockBehavior.byAccount.main = async () => {
+        mainCalls++;
+        return { ok: false, error: "429 quota", error_code: "QUOTA_EXHAUSTED" };
+      };
+      mockBehavior.byAccount.acc2 = async () => ({
+        ok: true,
+        text: "ROTATED-ON-REUSE",
+        usage: { prompt_tokens: 5, output_tokens: 2, total_tokens: 7 },
+      });
+      const r3 = await post2({
+        model: "aistudio/helium",
+        tools,
+        tool_choice: "auto",
+        messages: [
+          { role: "user", content: "ping" },
+          r1.json.choices[0].message,
+          { role: "tool", tool_call_id: tc.id, name: "ping", content: "pong" },
+          { role: "assistant", content: "DONE" },
+          { role: "user", content: "next" },
+        ],
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(mainCalls, 1, "main must NOT be retried after QUOTA_EXHAUSTED on reuse");
+      assert.equal(r3.headers.get("x-aiws-account"), "acc2");
+    } finally {
+      delete mockBehavior.byAccount.main;
+      delete mockBehavior.byAccount.acc2;
+      srv2.close();
+      fs.rmSync(tmp2, { recursive: true, force: true });
+    }
+  });
+
+  await test("HTTP: CORS preflight, 400 validation, and SSE client abort via res.on(close)", async () => {
+    const cors = await reqRaw("OPTIONS", "/v1/chat/completions");
+    assert.equal(cors.status, 204);
+    assert.equal(cors.headers.get("access-control-allow-origin"), "*");
+
+    const bad = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: { model: "aistudio/helium", messages: [{ role: "system", content: "only system" }] },
+    });
+    assert.equal(bad.status, 400);
+
+    // Abort mid-flight SSE request and verify server stays healthy
+    const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit3-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp3, pool, registry, readJsonBody, port: 0 });
+    const k3 = rtr.store.ensureKey();
+    const srv3 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv3.listen(0, "127.0.0.1", res));
+    const p3 = srv3.address().port;
+    try {
+      mockBehavior.byAccount.main = async () => {
+        await new Promise((r) => setTimeout(r, 250));
+        return { ok: true, text: "LATE" };
+      };
+      await new Promise((resolve) => {
+        const rq = http.request(
+          `http://127.0.0.1:${p3}/v1/chat/completions`,
+          { method: "POST", headers: { Authorization: `Bearer ${k3}`, "Content-Type": "application/json" } },
+          () => {}
+        );
+        rq.on("error", () => resolve());
+        rq.write(JSON.stringify({ model: "aistudio/helium", stream: true, messages: [{ role: "user", content: "hi" }] }));
+        rq.end();
+        setTimeout(() => {
+          rq.destroy();
+          resolve();
+        }, 60);
+      });
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      delete mockBehavior.byAccount.main;
+      srv3.close();
+      fs.rmSync(tmp3, { recursive: true, force: true });
+    }
   });
 } finally {
   server.close();

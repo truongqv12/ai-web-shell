@@ -402,11 +402,11 @@ await runCase(13, "Structured Output (json_schema) + stop sequence", async () =>
 });
 
 if (!skipSlow) {
-  await runCase(14, "Long thinking (hydrogen:high) + SSE keep-alive comments", async () => {
+  await runCase(14, "Long thinking (carbon:high) + SSE keep-alive comments", async () => {
     const r = await api("POST", "/v1/chat/completions", {
       timeoutMs: 240000,
       body: {
-        model: "aistudio/hydrogen:high",
+        model: "aistudio/carbon:high",
         stream: true,
         stream_options: { include_usage: true },
         messages: [{ role: "user", content: "Find the smallest positive integer n such that 2^n + 1 is divisible by 19. Reply with just the number." }],

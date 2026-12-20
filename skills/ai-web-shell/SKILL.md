@@ -1,12 +1,12 @@
 ---
 name: ai-web-shell
 description: >-
-  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` for Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video including .mp4+image motion transfer, Lyria music, Deep Research, model/effort, multi-turn same-session), ChatGPT Web (Projects management: list/create projects, read/update project instructions, upload files to project sources, run chats inside a specific project; GPT-6.2 / GPT-6 / GPT-5.6 Sol, Thinking Effort slider instant/medium/high, Create image, Web search, Deep research), AND $0 Multi-Engine TTS (`ai-cli tts` via AI Studio Gemini 3.8 Flash TTS 70 free multilingual voices/Style/multi-speaker, ChatGPT 9 Neural voices, Gemini 0.3s direct XqA3Ic, plus batch YouTube `voice_script.json` with SHA-256 resume, `timeline.json` and FFmpeg `-14 LUFS` concat). Zero MCP startup overhead. Use whenever the user asks to call Gemini Web or ChatGPT, manage ChatGPT Projects, synthesize expressive $0 TTS/voiceovers, generate images/Veo videos/motion transfer/Deep Research via their web accounts, import cookies, or manage the local AI Web Shell daemon.
+  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` (multi-account, 1-click Chrome login) for: (1) AI Studio Chat without API key using Google AI Pro/Ultra quota (`helium` fast / `neon` coding / `carbon` flagship, file upload via Drive, live `models`, `doctor`, async `submit`/`collect`/`read`, `--fallback`), (2) OpenAI-Compatible `/v1` API (`http://127.0.0.1:19450/v1`, persistent `openai.key`, Tray toggle, SSE keepalive, Tool-Call Shim, Hybrid Prefix Reuse, multi-account 429 rotation for Cline/Roo/OpenCode/Continue/Cursor), (3) Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video + motion transfer, Lyria music, Deep Research, async Computer Tasks), (4) ChatGPT Web + Projects (GPT-6.2 / GPT-6 / GPT-5.6 Sol, Hybrid API, Create image, Web search, Deep research), AND (5) $0 Multi-Engine TTS (`ai-cli tts` via AI Studio 70 voices, ChatGPT 9 Neural voices, Gemini 0.3s direct). Zero MCP startup overhead. Use whenever the user asks to call Gemini, AI Studio, or ChatGPT, connect an OpenAI-compatible coding agent, manage accounts/login/cookies, synthesize $0 TTS, or generate images/Veo videos/Deep Research.
 ---
 
 # AI Web Shell — Unified Portable CLI (`ai-cli`)
 
-Single-binary (~357 MB), lazy-load Electron shell (`AIWebShell.exe`, port `19450`) unifying **Gemini Ultra** (`persist:gemini`) and **ChatGPT + Projects** (`persist:chatgpt`) with **zero MCP startup overhead**, 0 MB RAM for whichever provider is not in use, 3-tier RAM hygiene, and auto-healing crash watchdogs.
+Single-binary, lazy-load Electron shell (`AIWebShell.exe`, port `19450`) unifying **AI Studio Chat + OpenAI `/v1` API**, **Gemini Ultra**, **ChatGPT + Projects**, and **$0 Multi-Engine TTS** across **multiple isolated accounts** — with **zero MCP startup overhead**, 0 MB RAM for idle providers, 3-tier RAM hygiene, and auto-healing watchdogs.
 
 ## CLI Binary Path
 
@@ -27,31 +27,37 @@ All commands output structured JSON to `stdout` and require **zero Python / zero
 ## Global Commands
 
 ```powershell
-& $AI status --start                                    # Unified status of Gemini + ChatGPT & RAM
-& $AI warm [all|gemini|chatgpt]                         # Pre-warm hidden tabs in tray (instant ~1-3s warm runs; 2h idle keep-warm)
-& $AI pack .\src --compress --out context.md            # Pack 1 or many files/dirs into ONE AI-ready .md/.xml (Repomix-style, zero-dep)
-& $AI sessions [--provider all|gemini|chatgpt] [-l 20]  # List saved async sessions (job_id, chat_url, conversation_id, status)
-& $AI fetch <job_id|chat_url|uuid> --out-md result.md   # Fetch result of a submitted/timed-out session (fast Hybrid API first)
-& $AI metrics                                           # Process-tree RAM breakdown
-& $AI purge --provider all --http-cache --evict         # Evict idle renderers (keep both logins!)
-& $AI quit                                              # Flush all cookies to disk -> 0 MB RAM
+& $AI status --start                                             # Unified status of Gemini + AI Studio + ChatGPT & RAM
+& $AI warm [all|gemini|chatgpt|aistudio]                         # Pre-warm hidden tabs in tray (2h idle keep-warm)
+& $AI openai status|start|stop|key|autostart|fallback            # Manage OpenAI-compatible /v1 API (persistent key + Tray toggle)
+& $AI pack .\src --compress --out context.md                     # Pack files/dirs into ONE AI-ready .md/.xml (zero-dep)
+& $AI sessions [--provider all|aistudio|gemini|chatgpt] [-l 20]  # List saved async sessions (job_id, chat_url, status)
+& $AI fetch <job_id|chat_url|uuid> --out-md result.md            # Fetch result of any submitted/timed-out session (3 providers)
+& $AI metrics                                                    # Process-tree RAM breakdown
+& $AI purge --provider all --http-cache --evict                  # Evict idle renderers (keep all logins!)
+& $AI quit                                                       # Flush all cookies to disk -> 0 MB RAM
 ```
 
 ## Auto Model & Effort Selection Policy (No Need for User to Name a Model)
 
 Whenever the user asks to use **"model xịn" / "model cao nhất" / "tư duy cao nhất" / "hỏi ý kiến model cấp cao" / research / code review / architecture**, or does NOT specify a model for chat/research:
+- **AI Studio** (fast & clean RPC, Ultra quota):
+  - **Fast / general**: `helium` (`gemini-helium`) + `low`
+  - **Coding / agent**: `neon` (`gemini-4-neon`) + `medium` or `high`
+  - **Highest / flagship reasoning**: `carbon` (`gemini-4-carbon`) + `high`
+  - *(Note: `hydrogen` is being deprecated — prefer `neon` for coding and `carbon` for flagship tasks.)*
 - **ChatGPT**: Automatically use **`gpt-6.2` + `high`** (highest model + max thinking effort — already the CLI default when `--model`/`--effort` are omitted).
-- **Gemini**: Automatically use **`carbon` (`4 Carbon`) + `high` (`Cao`)** (highest model + max thinking effort — already the CLI default for `chat`/`deep_research` when `--model`/`--effort` are omitted).
+- **Gemini Web**: Automatically use **`carbon` (`4 Carbon`) + `high` (`Cao`)** (highest model + max thinking effort — already the CLI default for `chat`/`deep_research`).
 - **Image generation (`--mode image`)**: Unless the user explicitly requests a higher model, automatically use the **lowest & fastest** combo (`gpt-5.6-sol` + `instant` on ChatGPT, `auto` on Gemini — already auto-defaulted by CLI).
-- **Quick/trivial lookup** (only when the user explicitly asks for fast/quick/nhanh): override with `--effort instant` (ChatGPT) or `--model auto` / `--effort low` (Gemini).
+- **Quick/trivial lookup** (only when the user explicitly asks for fast/quick/nhanh): override with `aistudio --model helium --effort low`, `--effort instant` (ChatGPT), or `--model auto` / `--effort low` (Gemini).
 
 ## Mandatory Long-Task Policy: Subagent + Save Session + Fetch Later
 
 **DO NOT block the main conversation waiting 3–30 minutes on a single synchronous `run` call!**
 
-- **Quick tasks (`< 60s`)** — run directly: `image` (fast default), `chats`, `projects`, `read`, `chat` with `instant`/`medium` effort.
+- **Quick tasks (`< 60s`)** — run directly: AI Studio `helium`/`neon`, `image` (fast default), `chats`, `projects`, `read`, `chat` with `instant`/`medium` effort.
 - **Long / Heavy tasks (`2–35 min`)** — specifically:
-  - ChatGPT `GPT-6` + `high` + `--mode search` or deep architecture/code-review synthesis
+  - ChatGPT `GPT-6.2` + `high` + `--mode search` or deep architecture/code-review synthesis
   - Any `--mode deep_research` (ChatGPT `3–10m`, Gemini `10–35m`)
   - Gemini `--mode video` (Veo `2–5m`) or heavy `4 Carbon` + `high` analysis
 - **Required Pattern for Long Tasks**:
@@ -59,7 +65,7 @@ Whenever the user asks to use **"model xịn" / "model cao nhất" / "tư duy ca
   2. **Inside the subagent (or async main flow), prefer `submit` → persist session → `fetch` later**:
      ```powershell
      # Step 1: Async submit (~3-9s) — auto-saves {job_id, chat_url, conversation_id} to %APPDATA%\ai-web-shell\sessions.json
-     & $AI chatgpt submit --model gpt-6 --effort high --mode search --prompt-file brief.txt
+     & $AI chatgpt submit --model gpt-6.2 --effort high --mode search --prompt-file brief.txt
      # Record the returned chat_url / conversation_id / job_id in scratch notes or pass it back to parent!
 
      # Step 2: Check or fetch later (fast Hybrid API read; pass --timeout 0 for instant non-blocking status check)
@@ -157,7 +163,8 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 | Goal | Command |
 | --- | --- |
 | Quick chat (fast model) | `& $AI aistudio run --model helium --effort low "Prompt"` |
-| Strong reasoning | `& $AI aistudio run --model hydrogen --effort high --prompt-file brief.txt` |
+| Coding / agent tasks | `& $AI aistudio run --model neon --effort medium --prompt-file brief.txt` |
+| Flagship / highest reasoning | `& $AI aistudio run --model carbon --effort high --prompt-file brief.txt` |
 | Attach files (text, code, images, PDF, audio, video) | `& $AI aistudio run -f spec.md -f mockup.png --model helium "Review"` |
 | System instructions / grounding | `& $AI aistudio run --system "You are..." --grounding "Prompt"` *(or `--no-grounding`)* |
 | Follow-up in the same chat | `& $AI aistudio run -c "Follow-up"` or `--chat-url "<chat_url from previous result>"` |
@@ -166,8 +173,8 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 | Retry & cross-provider failover | `& $AI aistudio run "..." --retries 2 --fallback gemini,chatgpt` |
 | Another Google account | `& $AI aistudio run --account work "Prompt"` |
 
-- **Models**: `neon` (`gemini-4-neon`) | `helium` (`gemini-helium`) | `hydrogen` (`gemini-4-hydrogen`) | `carbon` (`gemini-4-carbon`) | any full id from `ai-cli aistudio models` (51 total, 15 chat models). Empty = AI Studio default.
-- **Effort** (Thinking level): `minimal` | `low` | `medium` | `high` | `xhigh` — falls back to the nearest level a model supports (e.g. Neon has no Minimal → Low).
+- **Models**: `helium` (`gemini-helium`, fast) | `neon` (`gemini-4-neon`, coding) | `carbon` (`gemini-4-carbon`, flagship) | any full id from `ai-cli aistudio models`. Empty = AI Studio default.
+- **Effort** (Thinking level): `low` | `medium` | `high` *(plus `minimal` on Helium / `xhigh` where supported)* — falls back to the nearest level a model supports.
 - **Files (`-f` / `--file`)**: attached via `DOM.setFileInputFiles`; AI Studio uploads them to the account's **Google Drive** (`Google AI Studio` folder), auto-acknowledges the one-time media terms dialog, and waits until token chips finish loading.
 - **Result JSON**: `text`, `usage` (prompt/output/thought tokens), `subscription_tier` (`TIER2` = request billed to the Google AI subscription, `billing: "google-ai-subscription"`), `chat_url` (`/prompts/<id>`), `rpc_ms`, `attempts`.
 - **Timeout & Recovery**: `collect` on timeout returns `{ ok: false, timed_out: true, status: "in_progress", resume_hint }` while the job keeps running; `ai-cli fetch <job_id|chat_url>` works uniformly across `aistudio`, `gemini`, and `chatgpt`.
@@ -184,8 +191,10 @@ Runs inside the System Tray shell with a **persistent API key** (`%APPDATA%\ai-w
 | Start with Windows (hidden in Tray) | `& $AI openai autostart on` *(or `off`)* |
 | Default failover on all-429 | `& $AI openai fallback gemini,chatgpt` *(or `none`)* |
 
-- **Model syntax**: `[<account>@][<provider>/]<model>[:<effort>]` — e.g. `aistudio/helium`, `aistudio/hydrogen:high`, `work@aistudio/neon:medium`, `gemini/carbon`, `chatgpt/gpt-6.2`.
-- **Coding Agent features**: SSE streaming (`stream: true`, `include_usage`, 10s `: keepalive`), Prompt-based Tool-Call Shim (`tools` / `tool_choice` → `tool_calls` + `role: "tool"`), `response_format` (`json_object` / `json_schema`), `reasoning_effort`, multimodal base64 `image_url`, **Hybrid Smart Prefix Reuse** (`x-aiws-reused: true`, ~2.6s/turn), and automatic 15-min cooldown + multi-account Google rotation on `429`.
+- **Endpoints**: `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/chat/completions` (CORS enabled, 32 MB body limit).
+- **Model syntax**: `[<account>@][<provider>/]<model>[:<effort>]` — e.g. `aistudio/helium`, `aistudio/neon:medium`, `aistudio/carbon:high`, `work@aistudio/neon`, `gemini/carbon`, `chatgpt/gpt-6.2`.
+- **Optional headers**: `X-AI-Account`, `X-AI-Fallback` (e.g. `gemini,chatgpt`), `X-AI-Timeout` (seconds). Response headers report `x-aiws-provider`, `x-aiws-account`, `x-aiws-reused`.
+- **Coding Agent features**: SSE streaming (`stream: true`, `include_usage`, 10s `: keepalive`), Prompt-based Tool-Call Shim (`tools` / `tool_choice` → `tool_calls` + `role: "tool"`), `response_format` (`json_object` / `json_schema`), `reasoning_effort`, multimodal base64 `image_url`, **Hybrid Smart Prefix Reuse** (`x-aiws-reused: true`, ~2s/turn including tool loops), and automatic 15-min cooldown + multi-account Google rotation on `429`.
 
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 
@@ -269,12 +278,12 @@ Outputs: `scenes/<id>.wav`, `manifest.json` (SHA-256 cache — re-running only r
 
 ## Rules, Session Durability & Safety
 
-1. **Image Generation Default (Fastest Model)**: Unless the user explicitly requests a higher model/effort, **always generate images with the lowest & fastest model** (`--mode image` auto-defaults to `gpt-5.6-sol` + `instant` on ChatGPT and `auto` on Gemini when `--model`/`--effort` are omitted — ~40% faster with the same underlying image engine). For ChatGPT chat/code/research, defaults remain `gpt-6` + `high` (max).
+1. **Image Generation Default (Fastest Model)**: Unless the user explicitly requests a higher model/effort, **always generate images with the lowest & fastest model** (`--mode image` auto-defaults to `gpt-5.6-sol` + `instant` on ChatGPT and `auto` on Gemini when `--model`/`--effort` are omitted — ~40% faster with the same underlying image engine). For ChatGPT chat/code/research, defaults remain `gpt-6.2` + `high` (max).
 2. **Multiline / Vietnamese prompts**: Always use `--prompt-file <utf8.txt>` (or `--set-file` for Project Instructions) to avoid PowerShell quoting issues.
 3. **Never bypass anti-bot gates**:
    - If `CAPTCHA_REQUIRED` (Gemini) or `CLOUDFLARE_REQUIRED` (ChatGPT) occurs → **STOP immediately** and ask the user to complete verification manually via `ai-cli <provider> show`.
 4. **Long-lived sessions (no frequent logout)**:
-   - **Gemini**: Export from a dedicated **Incognito** window: `https://accounts.google.com/robots.txt` + `https://gemini.google.com/app`, close Incognito without signing out, then run `ai-cli gemini import-cookies <accounts> <gemini>` (verify `has_accounts_lsid: true`, `session_durability: "long_lived_rotatable"`).
-   - **ChatGPT**: Sign in directly via `ai-cli chatgpt show` OR import Incognito cookies of `https://chatgpt.com` via `ai-cli chatgpt import-cookies <file>`.
+   - **Recommended (1-click Chrome login)**: Run `ai-cli login gemini [account]` or `ai-cli login chatgpt [account]` (uses a throwaway Chrome profile + `accounts.google.com/robots.txt` CDP snapshot incl. LSID, closes Chrome without logout, wipes profile so the app is the sole session holder).
+   - **Manual fallback**: Export from a dedicated **Incognito** window (`accounts.google.com/robots.txt` + `gemini.google.com/app` or `chatgpt.com`), close Incognito without signing out, then `ai-cli <provider> import-cookies <file>`.
    - Never print or log raw cookie values.
 5. **RAM hygiene**: After finishing a batch, run `& $AI purge --http-cache --evict` or `& $AI quit` (0 MB RAM).

@@ -19,7 +19,7 @@ const os = require("node:os");
 const path = require("node:path");
 const crypto = require("node:crypto");
 
-const { normalizeModel } = require("./providers/aistudio_chat_manager");
+const { normalizeModel, isChatModel } = require("./providers/aistudio_chat_manager");
 
 const COOLDOWN_MS = 15 * 60 * 1000;
 const PREFIX_TTL_MS = 30 * 60 * 1000;
@@ -35,17 +35,19 @@ const AISTUDIO_ALIASES = new Set([
   "pro",
 ]);
 
-const STATIC_GEMINI_MODELS = ["gemini/carbon", "gemini/neon", "gemini/hydrogen", "gemini/auto"];
+const STATIC_GEMINI_MODELS = ["gemini/carbon", "gemini/neon", "gemini/helium", "gemini/auto"];
 const STATIC_CHATGPT_MODELS = ["chatgpt/gpt-6.2", "chatgpt/gpt-6", "chatgpt/gpt-5.6-sol"];
 const STATIC_AISTUDIO_FALLBACK = [
   "aistudio/helium",
   "aistudio/neon",
-  "aistudio/hydrogen",
   "aistudio/carbon",
   "aistudio/gemini-helium",
   "aistudio/gemini-4-neon",
-  "aistudio/gemini-4-hydrogen",
   "aistudio/gemini-4-carbon",
+  "aistudio/gemini-3.8-flash",
+  "aistudio/gemini-3.1-pro-preview",
+  "aistudio/gemini-flash-latest",
+  "aistudio/gemini-pro-latest",
 ];
 
 // ------------------------------------------------------------------ Config & Key Store
@@ -54,37 +56,48 @@ function createOpenAIConfigStore(userDataDir) {
   fs.mkdirSync(userDataDir, { recursive: true });
   const keyPath = path.join(userDataDir, "openai.key");
   const configPath = path.join(userDataDir, "openai.json");
+  let cachedKey = null;
+  let cachedConfig = null;
 
   function ensureKey() {
     if (process.env.AI_OPENAI_API_KEY && process.env.AI_OPENAI_API_KEY.trim()) {
       return process.env.AI_OPENAI_API_KEY.trim();
     }
+    if (cachedKey) return cachedKey;
     try {
       if (fs.existsSync(keyPath)) {
         const k = fs.readFileSync(keyPath, "utf-8").trim();
-        if (k) return k;
+        if (k) {
+          cachedKey = k;
+          return k;
+        }
       }
     } catch {}
     const k = `sk-aiws-${crypto.randomBytes(24).toString("hex")}`;
     fs.writeFileSync(keyPath, k, { encoding: "utf-8", mode: 0o600 });
+    cachedKey = k;
     return k;
   }
 
   function rotateKey() {
     const k = `sk-aiws-${crypto.randomBytes(24).toString("hex")}`;
     fs.writeFileSync(keyPath, k, { encoding: "utf-8", mode: 0o600 });
+    cachedKey = k;
     return k;
   }
 
   function getConfig() {
+    if (cachedConfig) return { ...cachedConfig };
     const def = { enabled: true, autostart: false, fallback: "" };
     try {
       if (fs.existsSync(configPath)) {
         const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-        return { ...def, ...parsed, enabled: parsed.enabled !== false };
+        cachedConfig = { ...def, ...parsed, enabled: parsed.enabled !== false };
+        return { ...cachedConfig };
       }
     } catch {}
-    return def;
+    cachedConfig = def;
+    return { ...cachedConfig };
   }
 
   function setConfig(patch = {}) {
@@ -94,7 +107,8 @@ function createOpenAIConfigStore(userDataDir) {
     if (typeof patch.autostart === "boolean") next.autostart = patch.autostart;
     if (typeof patch.fallback === "string") next.fallback = patch.fallback.trim();
     fs.writeFileSync(configPath, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 0o600 });
-    return next;
+    cachedConfig = next;
+    return { ...next };
   }
 
   return { keyPath, configPath, ensureKey, rotateKey, getConfig, setConfig };
@@ -252,6 +266,22 @@ function normalizeMessageContent(content, tempFiles) {
   return { text: textParts.join("\n"), fileHashes };
 }
 
+function canonicalizeToolCalls(tcs) {
+  if (!Array.isArray(tcs) || !tcs.length) return null;
+  return tcs.map((tc) => {
+    const fn = tc?.function || {};
+    let args = fn.arguments ?? "";
+    if (typeof args === "string") {
+      try {
+        args = JSON.stringify(JSON.parse(args));
+      } catch {}
+    } else {
+      args = JSON.stringify(args);
+    }
+    return { name: String(fn.name || ""), arguments: args };
+  });
+}
+
 function normalizeMessages(messages) {
   if (!Array.isArray(messages) || messages.length === 0) {
     throw Object.assign(new Error("`messages` must be a non-empty array"), { status: 400, type: "invalid_request_error" });
@@ -285,7 +315,7 @@ function normalizeMessages(messages) {
         t: turn.text,
         n: turn.name,
         id: turn.tool_call_id,
-        tc: turn.tool_calls,
+        tc: canonicalizeToolCalls(turn.tool_calls),
         f: turn.fileHashes,
       })
     );
@@ -301,11 +331,9 @@ function normalizeMessages(messages) {
 
 // ------------------------------------------------------------------ Tool-Call Shim & Response Format
 
-function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
+/** Keep system tool schema stable across tool_choice changes so Round 2+ of tool loops hits Prefix Reuse. */
+function buildToolSystemPrompt(tools, parallelToolCalls) {
   if (!Array.isArray(tools) || tools.length === 0) return "";
-  if (toolChoice === "none") {
-    return "Do NOT call any tools or emit <tool_call> tags. Answer directly in plain text.";
-  }
 
   const defs = tools
     .filter((t) => t && t.type === "function" && t.function && t.function.name)
@@ -316,14 +344,6 @@ function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
     }));
   if (!defs.length) return "";
 
-  let choiceRule =
-    "You may either answer the user directly OR call one or more of the tools below when needed.";
-  if (toolChoice === "required") {
-    choiceRule = "You MUST call at least one of the tools below in your response. Do not answer without calling a tool.";
-  } else if (toolChoice && typeof toolChoice === "object" && toolChoice.function?.name) {
-    choiceRule = `You MUST call the tool named "${toolChoice.function.name}" in your response.`;
-  }
-
   const parallelRule =
     parallelToolCalls === false
       ? "Call at most ONE tool per turn."
@@ -331,7 +351,7 @@ function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
 
   return [
     "# Tool Calling Protocol",
-    choiceRule,
+    "You may either answer the user directly OR call one or more of the tools below when needed.",
     parallelRule,
     'To call a tool, output ONLY valid JSON inside <tool_call>...</tool_call> tags with exact keys "name" and "arguments" (an object):',
     '<tool_call>{"name":"tool_name","arguments":{"param":"value"}}</tool_call>',
@@ -340,6 +360,19 @@ function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
     "Available tools (JSON):",
     JSON.stringify(defs),
   ].join("\n");
+}
+
+function buildToolChoiceDirective(toolChoice) {
+  if (toolChoice === "none") {
+    return "[Directive: Do NOT call any tools or emit <tool_call> tags in this turn. Answer directly in plain text.]";
+  }
+  if (toolChoice === "required") {
+    return "[Directive: You MUST call at least one available tool in this turn using <tool_call>{...}</tool_call>.]";
+  }
+  if (toolChoice && typeof toolChoice === "object" && toolChoice.function?.name) {
+    return `[Directive: You MUST call the tool named "${toolChoice.function.name}" in this turn using <tool_call>{...}</tool_call>.]`;
+  }
+  return "";
 }
 
 function buildResponseFormatPrompt(responseFormat) {
@@ -400,11 +433,34 @@ function formatTurnsForPrompt(turns, isDelta = false) {
     .join("\n\n");
 }
 
+/** Find end index (exclusive) of the balanced JSON object starting at `openBraceIdx` (respects strings & escapes). */
+function findBalancedJsonEnd(str, openBraceIdx) {
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (let i = openBraceIdx; i < str.length; i++) {
+    const ch = str[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === "\\") esc = true;
+      else if (ch === '"') inStr = false;
+    } else {
+      if (ch === '"') inStr = true;
+      else if (ch === "{") depth++;
+      else if (ch === "}") {
+        depth--;
+        if (depth === 0) return i + 1;
+      }
+    }
+  }
+  return -1;
+}
+
 /**
  * Parse `<tool_call>{...}</tool_call>` blocks from model output.
- * Resilient to markdown fences around tags, nested JSON braces, and unclosed trailing tags.
+ * Resilient to literal `</tool_call>` inside JSON string values, markdown fences, and unclosed tags.
  */
-function parseToolCalls(rawText, tools = []) {
+function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) {
   const text = String(rawText || "");
   if (!tools || !tools.length || !text.includes("<tool_call>")) {
     return { content: text, tool_calls: [] };
@@ -424,52 +480,46 @@ function parseToolCalls(rawText, tools = []) {
     const start = text.indexOf(openTag, pos);
     if (start < 0) break;
     const bodyStart = start + openTag.length;
-    let end = text.indexOf(closeTag, bodyStart);
-    let inner;
-    let blockEnd;
-    if (end >= 0) {
-      inner = text.slice(bodyStart, end).trim();
-      blockEnd = end + closeTag.length;
-    } else {
-      // Fallback: unclosed <tool_call> — try to extract balanced JSON object from bodyStart
-      inner = text.slice(bodyStart).trim();
-      blockEnd = text.length;
+
+    // Skip whitespace and optional opening ```json fence
+    let scan = bodyStart;
+    while (scan < text.length && /\s/.test(text[scan])) scan++;
+    if (text.slice(scan, scan + 3) === "```") {
+      const nl = text.indexOf("\n", scan);
+      if (nl >= 0) scan = nl + 1;
+      while (scan < text.length && /\s/.test(text[scan])) scan++;
     }
 
-    // Strip optional ```json ... ``` inside the tag
-    inner = inner.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
-
     let parsed = null;
-    try {
-      parsed = JSON.parse(inner);
-    } catch {
-      // Try extracting first balanced {...} JSON object
-      const firstBrace = inner.indexOf("{");
-      if (firstBrace >= 0) {
-        let depth = 0;
-        let inStr = false;
-        let esc = false;
-        for (let i = firstBrace; i < inner.length; i++) {
-          const ch = inner[i];
-          if (inStr) {
-            if (esc) esc = false;
-            else if (ch === "\\") esc = true;
-            else if (ch === '"') inStr = false;
-          } else {
-            if (ch === '"') inStr = true;
-            else if (ch === "{") depth++;
-            else if (ch === "}") {
-              depth--;
-              if (depth === 0) {
-                try {
-                  parsed = JSON.parse(inner.slice(firstBrace, i + 1));
-                } catch {}
-                break;
-              }
-            }
-          }
+    let blockEnd = -1;
+
+    if (text[scan] === "{") {
+      const jsonEnd = findBalancedJsonEnd(text, scan);
+      if (jsonEnd > scan) {
+        try {
+          parsed = JSON.parse(text.slice(scan, jsonEnd));
+        } catch {}
+        // Advance past optional closing ``` fence and </tool_call>
+        let after = jsonEnd;
+        while (after < text.length && /\s/.test(text[after])) after++;
+        if (text.slice(after, after + 3) === "```") {
+          after += 3;
+          while (after < text.length && /\s/.test(text[after])) after++;
+        }
+        if (text.startsWith(closeTag, after)) {
+          blockEnd = after + closeTag.length;
+        } else {
+          // Unclosed <tool_call>: stop right after the JSON object (never swallow trailing prose)
+          blockEnd = after;
         }
       }
+    }
+
+    if (blockEnd < 0) {
+      // Fallback for malformed content: skip past matching closeTag or just past openTag
+      const closeIdx = text.indexOf(closeTag, bodyStart);
+      pos = closeIdx >= 0 ? closeIdx + closeTag.length : bodyStart;
+      continue;
     }
 
     if (parsed && typeof parsed === "object" && typeof parsed.name === "string" && parsed.name.trim()) {
@@ -493,20 +543,22 @@ function parseToolCalls(rawText, tools = []) {
 
   if (!calls.length) return { content: text, tool_calls: [] };
 
+  const finalCalls = parallelToolCalls === false ? calls.slice(0, 1) : calls;
+  const finalRanges = parallelToolCalls === false ? ranges.slice(0, 1) : ranges;
+
   // Reconstruct remaining prose outside the matched <tool_call> blocks
   let rem = "";
   let cur = 0;
-  for (const [s, e] of ranges) {
+  for (const [s, e] of finalRanges) {
     rem += text.slice(cur, s);
     cur = e;
   }
   rem += text.slice(cur);
-  // Strip empty markdown fences left around stripped tool_call tags
   rem = rem.replace(/```(?:xml|json)?\s*```/g, "").trim();
 
   return {
     content: rem || null,
-    tool_calls: calls,
+    tool_calls: finalCalls,
   };
 }
 
@@ -708,7 +760,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         t: assistantText || "",
         n: "",
         id: "",
-        tc: assistantToolCalls && assistantToolCalls.length ? assistantToolCalls : null,
+        tc: canonicalizeToolCalls(assistantToolCalls),
         f: [],
       })
     );
@@ -751,20 +803,17 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       items.push({ id, object: "model", created, owned_by });
     };
 
-    // Short aliases first (convenient for IDE pickers)
-    for (const alias of ["aistudio/helium", "aistudio/neon", "aistudio/hydrogen", "aistudio/carbon"]) {
+    // Short aliases first (convenient for IDE pickers: helium=fast, neon=coding, carbon=flagship)
+    for (const alias of ["aistudio/helium", "aistudio/neon", "aistudio/carbon"]) {
       push(alias, "aistudio");
     }
 
-    // Live AI Studio models (cached 30 min; falls back to static list if not yet fetched)
+    // Use already-cached live models (within 30-min TTL) — NEVER navigate chatWindow on /v1/models (keeps <5ms & preserves active chat)
     let liveModels = null;
     try {
-      const mgr = pool.get("aistudio");
-      if (mgr.chat && mgr.chat._models && mgr.chat._models.length) {
-        liveModels = mgr.chat._models.filter((m) => !/tts|imagen|veo|lyria|embedding|live/i.test(m.id));
-      } else {
-        const res = await mgr.listModels({ refresh: false, all: false }).catch(() => null);
-        if (res && Array.isArray(res.models) && res.models.length) liveModels = res.models;
+      const mgr = pool.peek ? pool.peek("aistudio") : pool.get("aistudio");
+      if (mgr && mgr._chat && Array.isArray(mgr._chat._models) && mgr._chat._models.length && Date.now() - (mgr._chat._modelsAt || 0) < 30 * 60 * 1000) {
+        liveModels = mgr._chat._models.filter(isChatModel);
       }
     } catch {}
 
@@ -779,12 +828,36 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     return items;
   }
 
-  async function executeOnProvider({ provider, account, model, effort, systemPrompt, turns, fullPrompt, deltaPrompt, reuseChatUrl, allFiles, deltaFiles, timeoutSec }) {
+  function classifyErrorFromResult(r, fallbackMsg = "AI Studio returned empty response") {
+    const errMsg = (r && r.error) || fallbackMsg;
+    const rawCode = String((r && r.error_code) || "");
+    let code = rawCode || "UPSTREAM_ERROR";
+    if (r?.timed_out) code = "TIMEOUT";
+    else if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) code = "QUOTA_EXHAUSTED";
+    else if (code === "AUTH_REQUIRED" || /AUTH_REQUIRED|sign-in|HTTP 401|HTTP 403/i.test(errMsg)) code = "AUTH_REQUIRED";
+    return Object.assign(new Error(errMsg), { code });
+  }
+
+  async function executeOnProvider({
+    provider,
+    account,
+    model,
+    effort,
+    systemPrompt,
+    fullPrompt,
+    deltaPrompt,
+    reuseChatUrl,
+    allFiles,
+    deltaFiles,
+    timeoutSec,
+    onLateChatUrl,
+  }) {
     if (provider === "aistudio") {
       const mgr = pool.get("aistudio", account);
       if (reuseChatUrl) {
+        let r;
         try {
-          const r = await mgr.runTask({
+          r = await mgr.runTask({
             prompt: deltaPrompt,
             model,
             effort,
@@ -794,11 +867,17 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             timeout_sec: timeoutSec,
             retries: 1,
           });
-          if (r && r.ok !== false && r.text) return { ...r, reused: true, account: mgr.accountName };
         } catch (err) {
-          // If continue failed (expired chat, etc.), drop prefix cache and fall through to fresh chat
           prefixCache.delete(mgr.accountName);
-          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED/.test(String(err.code || err.message || ""))) throw err;
+          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(String(err.code || err.message || ""))) throw err;
+          r = null;
+        }
+        if (r && r.ok !== false && r.text) return { ...r, reused: true, account: mgr.accountName };
+        if (r && r.ok === false) {
+          prefixCache.delete(mgr.accountName);
+          const classified = classifyErrorFromResult(r);
+          // Do NOT retry on the same broken/exhausted/timed-out account
+          if (/QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(classified.code)) throw classified;
         }
       }
       const r = await mgr.runTask({
@@ -809,6 +888,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         files: allFiles,
         timeout_sec: timeoutSec,
         retries: 2,
+        onLateChatUrl,
       });
       return { ...r, reused: false, account: mgr.accountName };
     }
@@ -833,6 +913,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       reused: false,
       account: mgr.accountName,
       error: r?.error || null,
+      error_code: r?.error_code || null,
+      timed_out: Boolean(r?.timed_out),
     };
   }
 
@@ -841,7 +923,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     try {
       body = await readJsonBody(req);
     } catch (err) {
-      return sendOpenAIError(res, 400, err.message || "Invalid JSON body", "invalid_request_error");
+      const status = err?.status || 400;
+      return sendOpenAIError(res, status, err.message || "Invalid JSON body", status === 413 ? "request_too_large" : "invalid_request_error");
     }
     if (!body || typeof body !== "object") {
       return sendOpenAIError(res, 400, "Request body must be a JSON object", "invalid_request_error");
@@ -870,11 +953,13 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       return sendOpenAIError(res, 400, "No user/assistant messages found", "invalid_request_error");
     }
 
-    const toolPrompt = buildToolSystemPrompt(tools, toolChoice, parallelToolCalls);
+    const toolPrompt = buildToolSystemPrompt(tools, parallelToolCalls);
+    const toolDirective = tools.length ? buildToolChoiceDirective(toolChoice) : "";
     const fmtPrompt = buildResponseFormatPrompt(responseFormat);
     const systemPrompt = [systemText, toolPrompt, fmtPrompt].filter(Boolean).join("\n\n");
     const systemHash = sha256(systemPrompt);
-    const fullPrompt = formatTurnsForPrompt(turns, false);
+    const baseFullPrompt = formatTurnsForPrompt(turns, false);
+    const fullPrompt = toolDirective ? `${baseFullPrompt}\n\n${toolDirective}` : baseFullPrompt;
     const allFiles = turns.flatMap((t) => t.files || []);
 
     const cfg = store.getConfig();
@@ -886,7 +971,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
     let clientAborted = false;
     let keepaliveTimer = null;
-    req.on("close", () => {
+    // Use res.on('close') (NOT req.on('close')): in Node 18+/22 req emits 'close' as soon as body is read.
+    res.on("close", () => {
       if (!res.writableEnded) clientAborted = true;
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer);
@@ -917,6 +1003,16 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       }, KEEPALIVE_MS);
     };
 
+    // Pending late-save hook: if AI Studio finishes /prompts/<id> after the 1.2s sync wait, still populate prefixCache!
+    let pendingPrefixPayload = null;
+    let lateChatUrl = "";
+    const onLateChatUrl = (u) => {
+      lateChatUrl = u;
+      if (pendingPrefixPayload) {
+        savePrefixEntry(pendingPrefixPayload.account, { ...pendingPrefixPayload, chatUrl: u });
+      }
+    };
+
     try {
       let result = null;
       let usedProvider = spec.provider;
@@ -931,7 +1027,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             code: "QUOTA_EXHAUSTED",
           });
         } else {
-          // Decide first candidate's reuse metadata so SSE headers can reflect it accurately
           const firstMatch = findPrefixMatch(candidates[0], spec.normalizedModel, spec.effort, systemHash, turns);
           if (isStream) {
             startSse({
@@ -944,7 +1039,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           for (const acc of candidates) {
             if (clientAborted) return;
             const match = findPrefixMatch(acc, spec.normalizedModel, spec.effort, systemHash, turns);
-            const deltaPrompt = match ? formatTurnsForPrompt(match.deltaTurns, true) : "";
+            const rawDelta = match ? formatTurnsForPrompt(match.deltaTurns, true) : "";
+            const deltaPrompt = rawDelta && toolDirective ? `${rawDelta}\n\n${toolDirective}` : rawDelta;
             const deltaFiles = match ? match.deltaTurns.flatMap((t) => t.files || []) : [];
 
             inFlight.set(acc, (inFlight.get(acc) || 0) + 1);
@@ -955,13 +1051,13 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                 model: spec.model,
                 effort: spec.effort,
                 systemPrompt,
-                turns,
                 fullPrompt,
                 deltaPrompt,
                 reuseChatUrl: match ? match.chatUrl : "",
                 allFiles,
                 deltaFiles,
                 timeoutSec,
+                onLateChatUrl,
               });
               if (r && r.ok !== false && r.text) {
                 result = r;
@@ -969,10 +1065,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                 usedAccount = r.account || acc;
                 break;
               }
-              const errMsg = (r && r.error) || "AI Studio returned empty response";
-              throw Object.assign(new Error(errMsg), {
-                code: r?.timed_out ? "TIMEOUT" : /quota|429/i.test(errMsg) ? "QUOTA_EXHAUSTED" : "UPSTREAM_ERROR",
-              });
+              throw classifyErrorFromResult(r);
             } catch (err) {
               lastErr = err;
               const code = String(err?.code || "");
@@ -997,7 +1090,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             model: spec.model,
             effort: spec.effort,
             systemPrompt,
-            turns,
             fullPrompt,
             deltaPrompt: "",
             reuseChatUrl: "",
@@ -1010,7 +1102,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             usedProvider = spec.provider;
             usedAccount = r.account || spec.account || "main";
           } else {
-            lastErr = new Error((r && r.error) || `${spec.provider} returned empty response`);
+            lastErr = classifyErrorFromResult(r, `${spec.provider} returned empty response`);
           }
         } catch (err) {
           lastErr = err;
@@ -1019,6 +1111,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
       // Optional cross-provider fallback (only if opted in via x-ai-fallback or openai.json)
       if (!result && !clientAborted && fallbackChain.length) {
+        if (isStream && !sseStarted) {
+          startSse({ "x-aiws-provider": fallbackChain[0], "x-aiws-account": "main", "x-aiws-reused": "false" });
+        }
         for (const fbProvider of fallbackChain) {
           if (clientAborted) return;
           try {
@@ -1028,7 +1123,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
               model: "",
               effort: spec.effort,
               systemPrompt,
-              turns,
               fullPrompt,
               deltaPrompt: "",
               reuseChatUrl: "",
@@ -1086,7 +1180,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       let finalContent = rawText;
       let parsedToolCalls = [];
       if (tools.length && toolChoice !== "none") {
-        const tc = parseToolCalls(rawText, tools);
+        const tc = parseToolCalls(rawText, tools, { parallelToolCalls });
         finalContent = tc.content;
         parsedToolCalls = tc.tool_calls;
       }
@@ -1094,17 +1188,21 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         finalContent = cleanJsonOutput(finalContent, responseFormat);
       }
 
-      // Save prefix cache for AI Studio so the next turn reuses this chat (~2.6s!)
-      if (usedProvider === "aistudio" && result.chat_url) {
-        savePrefixEntry(usedAccount, {
-          chatUrl: result.chat_url,
+      // Save prefix cache for AI Studio so the next turn reuses this chat (~2s!)
+      if (usedProvider === "aistudio") {
+        const effectiveUrl = result.chat_url || lateChatUrl;
+        const payload = {
+          account: usedAccount,
+          chatUrl: effectiveUrl,
           modelId: spec.normalizedModel,
           effort: spec.effort,
           systemHash,
           turns,
           assistantText: finalContent,
           assistantToolCalls: parsedToolCalls,
-        });
+        };
+        if (effectiveUrl) savePrefixEntry(usedAccount, payload);
+        else pendingPrefixPayload = payload;
       }
 
       const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;

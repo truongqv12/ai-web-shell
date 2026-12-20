@@ -206,10 +206,31 @@ if (!gotLock) {
     const accountSubmenu = (provider, family) =>
       accounts[family].accounts.map((a) => ({
         label: `${a.name}${a.label ? ` (${a.label})` : ""}${a.is_default ? "  ★" : ""}`,
-        submenu: [
-          { label: "Show Window", click: () => pool.get(provider, a.name).ensureMainWindow({ show: true }) },
-          { label: "Hide to Tray", click: () => pool.peek(provider, a.name)?.hideMainWindow() },
-        ],
+        submenu:
+          provider === "aistudio"
+            ? [
+                {
+                  label: "Show Chat Window",
+                  click: () => {
+                    const win = pool.get("aistudio", a.name).chat._window();
+                    win.show();
+                    win.focus();
+                  },
+                },
+                { label: "Show TTS Window", click: () => pool.get("aistudio", a.name).ensureMainWindow({ show: true }) },
+                {
+                  label: "Hide to Tray",
+                  click: () => {
+                    const mgr = pool.peek("aistudio", a.name);
+                    mgr?.hideMainWindow();
+                    if (mgr?._chat?.chatWindow && !mgr._chat.chatWindow.isDestroyed()) mgr._chat.chatWindow.hide();
+                  },
+                },
+              ]
+            : [
+                { label: "Show Window", click: () => pool.get(provider, a.name).ensureMainWindow({ show: true }) },
+                { label: "Hide to Tray", click: () => pool.peek(provider, a.name)?.hideMainWindow() },
+              ],
       }));
     tray.setContextMenu(
       Menu.buildFromTemplate([

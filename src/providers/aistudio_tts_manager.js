@@ -151,7 +151,9 @@ class AIStudioTTSManager {
   async _runMaintenanceTick() {
     if (this.quitting || this._activeTasks > 0 || this._queuedCount > 0) return;
     const win = this.mainWindow;
-    if (!win || win.isDestroyed() || win.isVisible()) return;
+    const chatWin = this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed() ? this._chat.chatWindow : null;
+    const hasHiddenWin = (win && !win.isDestroyed() && !win.isVisible()) || (chatWin && !chatWin.isVisible());
+    if (!hasHiddenWin) return;
     if (this.idleEvictMs > 0 && Date.now() - this.lastActivityAt >= this.idleEvictMs) {
       await this.recycleRenderer({ recreate: false, reason: "idle_evict" });
       this.idleEvictions++;
@@ -231,6 +233,7 @@ class AIStudioTTSManager {
   async recycleRenderer({ recreate = false, reason = "manual" } = {}) {
     await this.flushSession();
     const hadWindow = Boolean(this.mainWindow && !this.mainWindow.isDestroyed());
+    const hadChatWindow = Boolean(this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed());
     const wasVisible = Boolean(hadWindow && this.mainWindow.isVisible());
     if (hadWindow) {
       const oldWin = this.mainWindow;
@@ -239,11 +242,14 @@ class AIStudioTTSManager {
         oldWin.destroy();
       } catch {}
     }
+    if (hadChatWindow && this._chat) {
+      await this._chat.dispose().catch(() => {});
+    }
     this.isUnresponsive = false;
     this.rendererRecycles++;
     if (recreate && !this.quitting) this.ensureMainWindow({ show: wasVisible });
     await delay(200);
-    return { ok: true, recycled: hadWindow, recreated: Boolean(recreate && !this.quitting), reason };
+    return { ok: true, recycled: hadWindow || hadChatWindow, recreated: Boolean(recreate && !this.quitting), reason };
   }
 
   async purgeMemory(options = {}) {
@@ -259,11 +265,18 @@ class AIStudioTTSManager {
         purged = true;
       } catch {}
     }
+    if (this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed()) {
+      try {
+        this._chat.chatWindow.webContents.send("shell:purge-memory");
+        purged = true;
+      } catch {}
+    }
     return { purged, evicted: false };
   }
 
   async getStatus() {
     const win = this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null;
+    const chatWin = this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed() ? this._chat.chatWindow : null;
     let url = null;
     let noApiKey = null;
     let model = null;
@@ -292,13 +305,16 @@ class AIStudioTTSManager {
       ok: true,
       architecture: "single-window-persistent",
       partition: this.partitionName,
-      main_window_open: Boolean(win),
-      main_window_visible: Boolean(win && win.isVisible()),
-      url,
+      main_window_open: Boolean(win || chatWin),
+      tts_window_open: Boolean(win),
+      chat_window_open: Boolean(chatWin),
+      main_window_visible: Boolean((win && win.isVisible()) || (chatWin && chatWin.isVisible())),
+      url: url || (chatWin ? chatWin.webContents.getURL() : null),
       no_api_key_free_playground: noApiKey,
       detected_model: model,
       queued_tasks: this._queuedCount,
       active_tasks: this._activeTasks,
+      tracked_jobs: this._chat ? this._chat.jobs.size : 0,
       total_jobs_completed: this.totalJobsCompleted,
       renderer_recycles: this.rendererRecycles,
       idle_evictions: this.idleEvictions,
@@ -971,6 +987,7 @@ class AIStudioTTSManager {
       rpc_timeout_sec: body.rpc_timeout_sec,
       timeout_sec: body.timeout_sec,
       tag: body.tag || "",
+      onLateChatUrl: body.onLateChatUrl,
     };
   }
 

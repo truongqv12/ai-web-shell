@@ -13,25 +13,29 @@ const CAPTURE_DEFAULT_URL = {
   chatgpt: "https://chatgpt.com/",
 };
 
-function readJsonBody(req) {
+function readJsonBody(req, maxBytes = 2 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
+    let tooLarge = false;
     req.on("data", (c) => {
       total += c.length;
-      if (total > 2 * 1024 * 1024) {
-        reject(new Error("Request body too large"));
-        req.destroy();
+      if (total > maxBytes) {
+        tooLarge = true;
+        chunks.length = 0;
         return;
       }
       chunks.push(c);
     });
     req.on("end", () => {
+      if (tooLarge) {
+        return reject(Object.assign(new Error(`Request body exceeds ${Math.round(maxBytes / (1024 * 1024))} MB limit`), { status: 413 }));
+      }
       if (chunks.length === 0) return resolve({});
       try {
         resolve(JSON.parse(Buffer.concat(chunks).toString("utf-8")));
       } catch {
-        reject(new Error("Invalid JSON body"));
+        reject(Object.assign(new Error("Invalid JSON body"), { status: 400 }));
       }
     });
     req.on("error", reject);
@@ -39,6 +43,7 @@ function readJsonBody(req) {
 }
 
 function sendJson(res, status, payload) {
+  if (res.headersSent || res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
   res.writeHead(status, {
     "Content-Type": "application/json; charset=utf-8",
@@ -59,7 +64,7 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
     userDataDir,
     pool,
     registry,
-    readJsonBody,
+    readJsonBody: (req) => readJsonBody(req, 32 * 1024 * 1024),
     port,
     onConfigChanged: onOpenAIConfigChanged,
   });
@@ -85,7 +90,14 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
         const handled = await openai.handleRequest(req, res, urlPath, { loopbackToken: token });
         if (handled) return;
       } catch (err) {
-        return sendJson(res, 500, { error: { message: err instanceof Error ? err.message : String(err), type: "api_error", param: null, code: "internal_error" } });
+        if (!res.headersSent && !res.writableEnded) {
+          const body = JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err), type: "api_error", param: null, code: "internal_error" } });
+          res.writeHead(err?.status || 500, { "Content-Type": "application/json; charset=utf-8", "Content-Length": Buffer.byteLength(body), "Access-Control-Allow-Origin": "*" });
+          res.end(body);
+        } else if (!res.writableEnded) {
+          res.end();
+        }
+        return;
       }
     }
 

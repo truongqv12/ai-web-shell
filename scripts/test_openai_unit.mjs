@@ -1,0 +1,557 @@
+#!/usr/bin/env node
+/**
+ * Fast offline unit + HTTP integration tests for src/openai_compat.js.
+ * Covers OpenAI spec compliance, Tool-Call Shim edge cases, SSE streaming,
+ * Hybrid Prefix Reuse, multi-account 429 cooldown/rotation, fallback, and abort handling.
+ *
+ * Run: node scripts/test_openai_unit.mjs
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { createRequire } from "node:module";
+
+const require = createRequire(import.meta.url);
+const oai = require("../src/openai_compat");
+
+let passed = 0;
+let failed = 0;
+
+async function test(name, fn) {
+  const t0 = Date.now();
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS  ${name} (${Date.now() - t0}ms)`);
+  } catch (err) {
+    failed++;
+    console.error(`FAIL  ${name}: ${err && err.stack ? err.stack : err}`);
+  }
+}
+
+// ------------------------------------------------------------------ 1. Pure unit tests
+
+await test("parseModelSpec: aliases, prefixes, account, effort", () => {
+  assert.deepEqual(oai.parseModelSpec("aistudio/helium"), {
+    account: "",
+    provider: "aistudio",
+    model: "helium",
+    normalizedModel: "gemini-helium",
+    effort: "",
+  });
+  assert.deepEqual(oai.parseModelSpec("work@aistudio/hydrogen:high"), {
+    account: "work",
+    provider: "aistudio",
+    model: "hydrogen",
+    normalizedModel: "gemini-4-hydrogen",
+    effort: "high",
+  });
+  assert.deepEqual(oai.parseModelSpec("gemini-4-neon", "medium", "acc2"), {
+    account: "acc2",
+    provider: "aistudio",
+    model: "gemini-4-neon",
+    normalizedModel: "gemini-4-neon",
+    effort: "medium",
+  });
+  assert.equal(oai.parseModelSpec("gemini/carbon:high").provider, "gemini");
+  assert.equal(oai.parseModelSpec("chatgpt/gpt-6.2:high").provider, "chatgpt");
+  assert.equal(oai.parseModelSpec("gpt-6").provider, "chatgpt");
+});
+
+await test("parseToolCalls: single, parallel, fenced, nested code, unclosed & malformed resilience", () => {
+  const tools = [
+    { type: "function", function: { name: "read_file", parameters: {} } },
+    { type: "function", function: { name: "write_file", parameters: {} } },
+  ];
+
+  // Single with prose
+  const r1 = oai.parseToolCalls('Let me check.\n<tool_call>{"name":"read_file","arguments":{"path":"src/a.js"}}</tool_call>', tools);
+  assert.equal(r1.content, "Let me check.");
+  assert.equal(r1.tool_calls.length, 1);
+  assert.equal(r1.tool_calls[0].function.name, "read_file");
+  assert.deepEqual(JSON.parse(r1.tool_calls[0].function.arguments), { path: "src/a.js" });
+  assert.match(r1.tool_calls[0].id, /^call_/);
+
+  // Parallel calls with nested braces + escaped newlines/quotes
+  const raw2 = [
+    '<tool_call>{"name":"read_file","arguments":{"path":"a.js"}}</tool_call>',
+    '<tool_call>```json\n{"name":"write_file","arguments":{"path":"b.js","content":"function f() { return \\"hi\\n}\\"; }"}}\n```</tool_call>',
+  ].join("\n");
+  const r2 = oai.parseToolCalls(raw2, tools);
+  assert.equal(r2.content, null);
+  assert.equal(r2.tool_calls.length, 2);
+  assert.equal(r2.tool_calls[1].function.name, "write_file");
+  assert.ok(JSON.parse(r2.tool_calls[1].function.arguments).content.includes("function f()"));
+
+  // Unclosed tag fallback — must NOT swallow trailing prose!
+  const r3 = oai.parseToolCalls('<tool_call>{"name":"read_file","arguments":{"path":"c.js"}} Trailing note.', tools);
+  assert.equal(r3.tool_calls.length, 1);
+  assert.equal(r3.content, "Trailing note.");
+
+  // Embedded literal </tool_call> inside a JSON string value (e.g. agent editing openai_compat.js)
+  const rEmbed = oai.parseToolCalls(
+    '<tool_call>{"name":"write_file","arguments":{"path":"x.js","content":"const tag = \\"</tool_call>\\";"}}</tool_call>',
+    tools
+  );
+  assert.equal(rEmbed.tool_calls.length, 1);
+  assert.equal(JSON.parse(rEmbed.tool_calls[0].function.arguments).content, 'const tag = "</tool_call>";');
+
+  // parallelToolCalls: false enforces at most 1 call
+  const rSingle = oai.parseToolCalls(raw2, tools, { parallelToolCalls: false });
+  assert.equal(rSingle.tool_calls.length, 1);
+
+  // Completely broken JSON should NOT crash
+  const r4 = oai.parseToolCalls("<tool_call>{not valid json at all</tool_call>", tools);
+  assert.equal(r4.tool_calls.length, 0);
+  assert.ok(r4.content.includes("<tool_call>"));
+});
+
+await test("cleanJsonOutput & applyStopSequences", () => {
+  assert.equal(oai.cleanJsonOutput('```json\n{"ok":true}\n```', { type: "json_object" }), '{"ok":true}');
+  assert.equal(oai.applyStopSequences("hello STOP world", "STOP"), "hello ");
+  assert.equal(oai.applyStopSequences("abc END def STOP", ["STOP", "END"]), "abc ");
+});
+
+// ------------------------------------------------------------------ 2. HTTP Integration Tests
+
+const tmpUserData = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit-"));
+const callsLog = [];
+const mockBehavior = {
+  byAccount: {},
+  geminiReply: "GEMINI-FALLBACK-OK",
+};
+
+const mockAccounts = [{ name: "main" }, { name: "acc2" }];
+const registry = {
+  list: () => ({ google: { accounts: mockAccounts }, chatgpt: { accounts: [{ name: "main" }] } }),
+};
+
+const pool = {
+  get(provider, account) {
+    const acc = account || "main";
+    if (provider === "aistudio") {
+      return {
+        accountName: acc,
+        chat: {
+          _models: [
+            { id: "gemini-helium", name: "Gemini Helium" },
+            { id: "gemini-4-neon", name: "Gemini 4 Neon" },
+          ],
+        },
+        async runTask(input) {
+          callsLog.push({ provider, account: acc, ...input });
+          const fn = mockBehavior.byAccount[acc];
+          if (fn) return fn(input);
+          return {
+            ok: true,
+            text: `REPLY(${acc}): ${input.prompt.slice(0, 60)}`,
+            usage: { prompt_tokens: 12, output_tokens: 7, thought_tokens: 3, total_tokens: 22 },
+            chat_url: input.chat_url || `https://aistudio.google.com/prompts/mock-${acc}-${callsLog.length}`,
+          };
+        },
+      };
+    }
+    return {
+      accountName: acc,
+      async runTask(input) {
+        callsLog.push({ provider, account: acc, ...input });
+        return { ok: true, text: mockBehavior.geminiReply, chat_url: "https://gemini.google.com/app/mock" };
+      },
+    };
+  },
+};
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf-8")) : {});
+      } catch (e) {
+        reject(e);
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+const loopbackToken = "loopback-secret-token";
+let port = 0;
+let router;
+const server = http.createServer(async (req, res) => {
+  const urlPath = (req.url || "/").split("?")[0];
+  const handled = await router.handleRequest(req, res, urlPath, { loopbackToken });
+  if (!handled) {
+    res.writeHead(404);
+    res.end("not found");
+  }
+});
+
+await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+port = server.address().port;
+router = oai.createOpenAIRouter({ userDataDir: tmpUserData, pool, registry, readJsonBody, port });
+const apiKey = router.store.ensureKey();
+
+async function reqRaw(method, urlPath, { headers = {}, body = null } = {}) {
+  const res = await fetch(`http://127.0.0.1:${port}${urlPath}`, {
+    method,
+    headers: {
+      ...(body !== null ? { "Content-Type": "application/json" } : {}),
+      ...headers,
+    },
+    body: body !== null ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let json = null;
+  try {
+    json = JSON.parse(text);
+  } catch {}
+  return { status: res.status, headers: res.headers, text, json };
+}
+
+try {
+  await test("HTTP: persistent key, 401 unauthorized, 503 disabled, re-enable", async () => {
+    assert.match(apiKey, /^sk-aiws-[0-9a-f]{48}$/);
+    // Re-creating store returns the exact same key
+    const store2 = oai.createOpenAIConfigStore(tmpUserData);
+    assert.equal(store2.ensureKey(), apiKey);
+
+    const bad = await reqRaw("GET", "/v1/models", { headers: { Authorization: "Bearer wrong" } });
+    assert.equal(bad.status, 401);
+    assert.equal(bad.json.error.type, "authentication_error");
+
+    const off = await reqRaw("POST", "/openai/config", {
+      headers: { Authorization: `Bearer ${loopbackToken}` },
+      body: { enabled: false },
+    });
+    assert.equal(off.status, 200);
+    assert.equal(off.json.enabled, false);
+
+    const dis = await reqRaw("GET", "/v1/models", { headers: { Authorization: `Bearer ${apiKey}` } });
+    assert.equal(dis.status, 503);
+    assert.equal(dis.json.error.code, "openai_api_disabled");
+
+    await reqRaw("POST", "/openai/config", {
+      headers: { Authorization: `Bearer ${loopbackToken}` },
+      body: { enabled: true },
+    });
+    const ok = await reqRaw("GET", "/v1/models", { headers: { Authorization: `Bearer ${apiKey}` } });
+    assert.equal(ok.status, 200);
+    assert.equal(ok.json.object, "list");
+    assert.ok(ok.json.data.some((m) => m.id === "aistudio/helium"));
+    assert.ok(ok.json.data.some((m) => m.id === "aistudio/gemini-helium"));
+
+    const m1 = await reqRaw("GET", "/v1/models/aistudio/helium", { headers: { Authorization: `Bearer ${apiKey}` } });
+    assert.equal(m1.status, 200);
+    assert.equal(m1.json.id, "aistudio/helium");
+
+    const m404 = await reqRaw("GET", "/v1/models/does-not-exist", { headers: { Authorization: `Bearer ${apiKey}` } });
+    assert.equal(m404.status, 404);
+  });
+
+  await test("HTTP: non-stream completion + usage + Hybrid Prefix Reuse + cache miss on edit", async () => {
+    callsLog.length = 0;
+    const r1 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: {
+        model: "aistudio/helium",
+        reasoning_effort: "low",
+        messages: [
+          { role: "developer", content: "Be concise." },
+          { role: "user", content: "Remember code MANGO-9" },
+        ],
+      },
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-aiws-reused"), "false");
+    assert.equal(r1.json.usage.prompt_tokens, 12);
+    assert.equal(r1.json.usage.completion_tokens, 7);
+    assert.equal(r1.json.usage.completion_tokens_details.reasoning_tokens, 3);
+    const a1 = r1.json.choices[0].message.content;
+
+    // Turn 2 extending exact same conversation -> MUST reuse!
+    const r2 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: {
+        model: "aistudio/helium",
+        reasoning_effort: "low",
+        messages: [
+          { role: "developer", content: "Be concise." },
+          { role: "user", content: "Remember code MANGO-9" },
+          { role: "assistant", content: a1 },
+          { role: "user", content: "What was the code?" },
+        ],
+      },
+    });
+    assert.equal(r2.status, 200);
+    assert.equal(r2.headers.get("x-aiws-reused"), "true");
+    assert.equal(callsLog[1].continue_chat, true);
+    assert.equal(callsLog[1].prompt, "What was the code?");
+
+    // Turn 3 with edited turn 1 -> MUST miss cache and open new_chat
+    const r3 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: {
+        model: "aistudio/helium",
+        reasoning_effort: "low",
+        messages: [
+          { role: "developer", content: "Be concise." },
+          { role: "user", content: "Remember code EDITED-0" },
+          { role: "assistant", content: a1 },
+          { role: "user", content: "What was the code?" },
+        ],
+      },
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get("x-aiws-reused"), "false");
+    assert.ok(!callsLog[2].continue_chat);
+  });
+
+  await test("HTTP: SSE stream with include_usage + streaming parallel tool_calls", async () => {
+    router.clearPrefixCache();
+    mockBehavior.byAccount.main = async () => ({
+      ok: true,
+      text: '<tool_call>{"name":"get_time","arguments":{"tz":"UTC"}}</tool_call>\n<tool_call>{"name":"get_time","arguments":{"tz":"Asia/Ho_Chi_Minh"}}</tool_call>',
+      usage: { prompt_tokens: 50, output_tokens: 30, total_tokens: 80 },
+      chat_url: "https://aistudio.google.com/prompts/tool-stream-1",
+    });
+
+    const r = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: {
+        model: "aistudio/helium",
+        stream: true,
+        stream_options: { include_usage: true },
+        tools: [{ type: "function", function: { name: "get_time", parameters: { type: "object" } } }],
+        messages: [{ role: "user", content: "What time is it in UTC and VN?" }],
+      },
+    });
+    delete mockBehavior.byAccount.main;
+
+    assert.equal(r.status, 200);
+    assert.match(r.headers.get("content-type"), /text\/event-stream/);
+    const lines = r.text.split("\n").filter((l) => l.startsWith("data: "));
+    assert.equal(lines[lines.length - 1], "data: [DONE]");
+    const chunks = lines.slice(0, -1).map((l) => JSON.parse(l.slice(6)));
+    assert.equal(chunks[0].choices[0].delta.role, "assistant");
+    const tcChunks = chunks.filter((c) => c.choices?.[0]?.delta?.tool_calls);
+    assert.equal(tcChunks.length, 4); // 2 tool calls x (header + args)
+    const finishChunk = chunks.find((c) => c.choices?.[0]?.finish_reason);
+    assert.equal(finishChunk.choices[0].finish_reason, "tool_calls");
+    const usageChunk = chunks.find((c) => c.usage);
+    assert.equal(usageChunk.usage.total_tokens, 80);
+  });
+
+  await test("HTTP: base64 image upload creates temp file and cleans it up", async () => {
+    router.clearPrefixCache();
+    let capturedFiles = [];
+    mockBehavior.byAccount.main = async (input) => {
+      capturedFiles = [...(input.files || [])];
+      assert.equal(capturedFiles.length, 1);
+      assert.ok(fs.existsSync(capturedFiles[0]), "temp file must exist during provider call");
+      return { ok: true, text: "RED", usage: { prompt_tokens: 10, output_tokens: 1, total_tokens: 11 } };
+    };
+    const tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==";
+    const r = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: {
+        model: "aistudio/helium",
+        messages: [
+          {
+            role: "user",
+            content: [
+              { type: "text", text: "What color?" },
+              { type: "image_url", image_url: { url: `data:image/png;base64,${tinyPng}` } },
+            ],
+          },
+        ],
+      },
+    });
+    delete mockBehavior.byAccount.main;
+    assert.equal(r.status, 200);
+    assert.equal(r.json.choices[0].message.content, "RED");
+    assert.equal(fs.existsSync(capturedFiles[0]), false, "temp file must be deleted after request");
+  });
+
+  await test("HTTP: multi-account 429 cooldown rotation + 429 when all exhausted + opt-in x-ai-fallback", async () => {
+    router.clearPrefixCache();
+    mockBehavior.byAccount.main = async () => {
+      const e = new Error("QUOTA_EXHAUSTED: 429");
+      e.code = "QUOTA_EXHAUSTED";
+      throw e;
+    };
+    mockBehavior.byAccount.acc2 = async () => ({
+      ok: true,
+      text: "SERVED-BY-ACC2",
+      usage: { prompt_tokens: 5, output_tokens: 3, total_tokens: 8 },
+    });
+
+    // 1. main hits 429 -> rotates to acc2
+    const r1 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: { model: "aistudio/helium", messages: [{ role: "user", content: "hi" }] },
+    });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get("x-aiws-account"), "acc2");
+    assert.equal(r1.json.choices[0].message.content, "SERVED-BY-ACC2");
+
+    // 2. Now acc2 also hits 429 -> all exhausted -> returns 429 rate_limit_exceeded
+    mockBehavior.byAccount.acc2 = async () => {
+      const e = new Error("QUOTA_EXHAUSTED: 429");
+      e.code = "QUOTA_EXHAUSTED";
+      throw e;
+    };
+    const r2 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: { model: "aistudio/helium", messages: [{ role: "user", content: "hi2" }] },
+    });
+    assert.equal(r2.status, 429);
+    assert.equal(r2.json.error.code, "rate_limit_exceeded");
+
+    // 3. Same exhausted state WITH x-ai-fallback: gemini -> falls back to gemini
+    const r3 = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}`, "X-AI-Fallback": "gemini" },
+      body: { model: "aistudio/helium", messages: [{ role: "user", content: "hi3" }] },
+    });
+    assert.equal(r3.status, 200);
+    assert.equal(r3.headers.get("x-aiws-provider"), "gemini");
+    assert.equal(r3.json.choices[0].message.content, "GEMINI-FALLBACK-OK");
+
+    delete mockBehavior.byAccount.main;
+    delete mockBehavior.byAccount.acc2;
+  });
+
+  await test("HTTP: tool-loop Round 2 (tool_choice required -> auto) hits Prefix Reuse", async () => {
+    // Use a fresh router so cooldowns from previous test don't interfere
+    const tmp2 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit2-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp2, pool, registry, readJsonBody, port: 0 });
+    const k2 = rtr.store.ensureKey();
+    const srv2 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv2.listen(0, "127.0.0.1", res));
+    const p2 = srv2.address().port;
+    const post2 = async (body) => {
+      const res = await fetch(`http://127.0.0.1:${p2}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${k2}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, headers: res.headers, json: await res.json() };
+    };
+    try {
+      const tools = [{ type: "function", function: { name: "ping", parameters: { type: "object" } } }];
+      mockBehavior.byAccount.main = async () => ({
+        ok: true,
+        text: '<tool_call>{"name":"ping","arguments":{"x":1}}</tool_call>',
+        usage: { prompt_tokens: 10, output_tokens: 5, total_tokens: 15 },
+        chat_url: "https://aistudio.google.com/prompts/tool-reuse-1",
+      });
+      const r1 = await post2({ model: "aistudio/helium", tools, tool_choice: "required", messages: [{ role: "user", content: "ping" }] });
+      assert.equal(r1.status, 200);
+      const tc = r1.json.choices[0].message.tool_calls[0];
+
+      mockBehavior.byAccount.main = async (input) => {
+        assert.equal(input.continue_chat, true, "Round 2 must reuse chat");
+        return { ok: true, text: "DONE", usage: { prompt_tokens: 20, output_tokens: 2, total_tokens: 22 }, chat_url: input.chat_url };
+      };
+      const r2 = await post2({
+        model: "aistudio/helium",
+        tools,
+        tool_choice: "auto",
+        messages: [
+          { role: "user", content: "ping" },
+          r1.json.choices[0].message,
+          { role: "tool", tool_call_id: tc.id, name: "ping", content: "pong" },
+        ],
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("x-aiws-reused"), "true");
+
+      // Prefix-reuse returning { ok: false, error_code: "QUOTA_EXHAUSTED" } must rotate to acc2 without retrying main
+      let mainCalls = 0;
+      mockBehavior.byAccount.main = async () => {
+        mainCalls++;
+        return { ok: false, error: "429 quota", error_code: "QUOTA_EXHAUSTED" };
+      };
+      mockBehavior.byAccount.acc2 = async () => ({
+        ok: true,
+        text: "ROTATED-ON-REUSE",
+        usage: { prompt_tokens: 5, output_tokens: 2, total_tokens: 7 },
+      });
+      const r3 = await post2({
+        model: "aistudio/helium",
+        tools,
+        tool_choice: "auto",
+        messages: [
+          { role: "user", content: "ping" },
+          r1.json.choices[0].message,
+          { role: "tool", tool_call_id: tc.id, name: "ping", content: "pong" },
+          { role: "assistant", content: "DONE" },
+          { role: "user", content: "next" },
+        ],
+      });
+      assert.equal(r3.status, 200);
+      assert.equal(mainCalls, 1, "main must NOT be retried after QUOTA_EXHAUSTED on reuse");
+      assert.equal(r3.headers.get("x-aiws-account"), "acc2");
+    } finally {
+      delete mockBehavior.byAccount.main;
+      delete mockBehavior.byAccount.acc2;
+      srv2.close();
+      fs.rmSync(tmp2, { recursive: true, force: true });
+    }
+  });
+
+  await test("HTTP: CORS preflight, 400 validation, and SSE client abort via res.on(close)", async () => {
+    const cors = await reqRaw("OPTIONS", "/v1/chat/completions");
+    assert.equal(cors.status, 204);
+    assert.equal(cors.headers.get("access-control-allow-origin"), "*");
+
+    const bad = await reqRaw("POST", "/v1/chat/completions", {
+      headers: { Authorization: `Bearer ${apiKey}` },
+      body: { model: "aistudio/helium", messages: [{ role: "system", content: "only system" }] },
+    });
+    assert.equal(bad.status, 400);
+
+    // Abort mid-flight SSE request and verify server stays healthy
+    const tmp3 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit3-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp3, pool, registry, readJsonBody, port: 0 });
+    const k3 = rtr.store.ensureKey();
+    const srv3 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv3.listen(0, "127.0.0.1", res));
+    const p3 = srv3.address().port;
+    try {
+      mockBehavior.byAccount.main = async () => {
+        await new Promise((r) => setTimeout(r, 250));
+        return { ok: true, text: "LATE" };
+      };
+      await new Promise((resolve) => {
+        const rq = http.request(
+          `http://127.0.0.1:${p3}/v1/chat/completions`,
+          { method: "POST", headers: { Authorization: `Bearer ${k3}`, "Content-Type": "application/json" } },
+          () => {}
+        );
+        rq.on("error", () => resolve());
+        rq.write(JSON.stringify({ model: "aistudio/helium", stream: true, messages: [{ role: "user", content: "hi" }] }));
+        rq.end();
+        setTimeout(() => {
+          rq.destroy();
+          resolve();
+        }, 60);
+      });
+      await new Promise((r) => setTimeout(r, 300));
+    } finally {
+      delete mockBehavior.byAccount.main;
+      srv3.close();
+      fs.rmSync(tmp3, { recursive: true, force: true });
+    }
+  });
+} finally {
+  server.close();
+  fs.rmSync(tmpUserData, { recursive: true, force: true });
+}
+
+console.log(`\nUnit suite finished: ${passed} passed, ${failed} failed.`);
+process.exit(failed ? 1 : 0);

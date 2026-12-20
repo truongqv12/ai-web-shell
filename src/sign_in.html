@@ -2,100 +2,176 @@
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
-  <title>AI Web Shell — Đăng nhập &amp; Nạp Cookie (Gemini + ChatGPT)</title>
+  <title>AI Web Shell — Tài khoản</title>
   <style>
-    body { font-family: system-ui, -apple-system, Segoe UI, sans-serif; background: #14161a; color: #eceff4; margin: 0; padding: 22px; }
-    .card { max-width: 610px; margin: 0 auto; background: #1d2026; border: 1px solid #323842; border-radius: 14px; padding: 20px; }
-    h2 { margin: 0 0 10px; font-size: 18px; }
-    .tabs { display: flex; gap: 8px; margin-bottom: 14px; }
-    .tab { flex: 1; padding: 9px; border-radius: 8px; border: 1px solid #3c434f; background: #262a33; color: #cfd6e2; font-weight: 600; cursor: pointer; }
-    .tab.active-gemini { background: #1a3a6b; border-color: #4285f4; color: #fff; }
-    .tab.active-chatgpt { background: #0f4739; border-color: #10a37f; color: #fff; }
-    p { margin: 0 0 12px; color: #b6becb; font-size: 13px; line-height: 1.5; }
-    .row { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
-    button { border: 0; border-radius: 8px; padding: 9px 13px; cursor: pointer; font-weight: 600; font-size: 13px; }
-    .primary { background: #4285f4; color: #fff; }
-    .primary.chatgpt { background: #10a37f; }
-    .secondary { background: #2d323d; color: #eceff4; }
-    textarea { width: 100%; height: 150px; box-sizing: border-box; background: #121418; color: #eceff4; border: 1px solid #3b424e; border-radius: 8px; padding: 10px; font-family: Consolas, monospace; font-size: 12px; resize: vertical; }
-    .status { margin-top: 10px; font-size: 13px; min-height: 20px; }
-    .ok { color: #7ee787; }
-    .err { color: #f87171; }
+    :root { --bg:#0f1115; --card:#171a21; --line:#272c36; --muted:#8b93a3; --text:#e9edf3; --g:#4c8dff; --c:#10a37f; --ok:#3fb950; --warn:#d29922; --err:#f85149; }
+    * { box-sizing: border-box; }
+    body { margin:0; font:13px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--text); }
+    header { display:flex; align-items:center; justify-content:space-between; padding:16px 20px 8px; }
+    h1 { font-size:16px; margin:0; font-weight:650; }
+    .seg { display:flex; background:var(--card); border:1px solid var(--line); border-radius:10px; padding:3px; gap:3px; }
+    .seg button { border:0; background:transparent; color:var(--muted); padding:7px 14px; border-radius:8px; font-weight:600; cursor:pointer; }
+    .seg button.on { background:#232835; color:var(--text); }
+    main { padding:8px 20px 20px; }
+    .hint { color:var(--muted); margin:2px 0 12px; }
+    .list { display:flex; flex-direction:column; gap:8px; }
+    .acc { display:grid; grid-template-columns: 1fr auto; gap:6px 12px; align-items:center; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:12px 14px; }
+    .acc .name { font-weight:650; font-size:14px; }
+    .acc .meta { color:var(--muted); font-size:12px; }
+    .badge { display:inline-block; font-size:11px; font-weight:650; padding:2px 8px; border-radius:999px; margin-left:6px; vertical-align:1px; }
+    .b-ok { background:rgba(63,185,80,.15); color:var(--ok); } .b-warn { background:rgba(210,153,34,.15); color:var(--warn); } .b-off { background:#262b35; color:var(--muted); } .b-def { background:#262b35; color:#c9d1d9; }
+    .actions { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
+    button.btn { border:1px solid var(--line); background:#1f2430; color:var(--text); padding:7px 11px; border-radius:8px; font-weight:600; cursor:pointer; font-size:12px; }
+    button.btn:hover { border-color:#3a4150; }
+    button.pri { background:var(--g); border-color:var(--g); color:#fff; }
+    body.chatgpt button.pri { background:var(--c); border-color:var(--c); }
+    button:disabled { opacity:.55; cursor:progress; }
+    .add { display:flex; gap:8px; margin-top:12px; }
+    input[type=text], textarea { background:#0c0e12; color:var(--text); border:1px solid var(--line); border-radius:8px; padding:8px 10px; font-size:13px; }
+    .add input { flex:1; }
+    details { margin-top:14px; background:var(--card); border:1px solid var(--line); border-radius:12px; padding:10px 14px; }
+    summary { cursor:pointer; color:var(--muted); font-weight:600; }
+    textarea { width:100%; height:110px; margin-top:8px; font-family:Consolas,monospace; font-size:12px; resize:vertical; }
+    .row { display:flex; gap:8px; margin-top:8px; flex-wrap:wrap; align-items:center; }
+    #toast { margin-top:12px; min-height:18px; font-size:12px; }
+    .ok { color:var(--ok); } .err { color:var(--err); } .muted { color:var(--muted); }
   </style>
 </head>
 <body>
-  <div class="card">
-    <h2>AI Web Shell — Quản lý Phiên Đăng Nhập</h2>
-    <div class="tabs">
-      <button class="tab active-gemini" id="tab-gemini">Gemini Ultra (persist:gemini)</button>
-      <button class="tab" id="tab-chatgpt">ChatGPT + Projects (persist:chatgpt)</button>
+  <header>
+    <h1>AI Web Shell · Tài khoản</h1>
+    <div class="seg">
+      <button id="tab-gemini" class="on">Google (Gemini + AI Studio)</button>
+      <button id="tab-chatgpt">ChatGPT</button>
     </div>
-    <p id="hint"></p>
-    <div class="row">
-      <button class="secondary" id="btn-show">Mở cửa sổ trình duyệt trong app</button>
-      <button class="secondary" id="btn-open">Mở trên Chrome ngoài</button>
-      <input type="file" id="file-input" accept=".json,.txt,application/json,text/plain" style="display:none" />
-      <button class="secondary" id="btn-file">Chọn file .txt / .json</button>
+  </header>
+  <main>
+    <div class="hint" id="hint"></div>
+    <div class="list" id="list"></div>
+
+    <div class="add">
+      <input type="text" id="new-name" placeholder="Tên tài khoản mới (vd: work, acc2)" />
+      <input type="text" id="new-label" placeholder="Ghi chú / email (tuỳ chọn)" />
+      <button class="btn pri" id="btn-add">+ Thêm &amp; đăng nhập</button>
     </div>
-    <textarea id="box" placeholder="Dán Netscape cookies.txt hoặc Cookie-Editor JSON tại đây..."></textarea>
-    <div class="row" style="margin-top: 12px; margin-bottom: 0;">
-      <button class="primary" id="btn-import">Nạp Cookie &amp; Kích hoạt phiên</button>
-      <button class="secondary" id="btn-close">Đóng</button>
-    </div>
-    <div class="status" id="status"></div>
-  </div>
+
+    <details id="adv">
+      <summary>Nâng cao: nạp cookie thủ công (.txt / .json)</summary>
+      <div class="row">
+        <span class="muted">Vào tài khoản:</span>
+        <select id="adv-acc"></select>
+        <input type="file" id="file-input" accept=".json,.txt,application/json,text/plain" style="display:none" />
+        <button class="btn" id="btn-file">Chọn file</button>
+        <button class="btn" id="btn-ext">Mở site trên Chrome ngoài</button>
+      </div>
+      <textarea id="box" placeholder="Dán Netscape cookies.txt hoặc Cookie-Editor JSON..."></textarea>
+      <div class="row"><button class="btn pri" id="btn-import">Nạp cookie</button></div>
+    </details>
+
+    <div id="toast"></div>
+    <div class="row" style="justify-content:flex-end"><button class="btn" id="btn-close">Đóng</button></div>
+  </main>
+
   <script>
+    const api = window.aiShellAuth;
     let current = "gemini";
-    const tabG = document.getElementById("tab-gemini");
-    const tabC = document.getElementById("tab-chatgpt");
-    const hint = document.getElementById("hint");
-    const box = document.getElementById("box");
-    const btnImp = document.getElementById("btn-import");
-    const statusEl = document.getElementById("status");
+    let hasChrome = true;
+    const $ = (id) => document.getElementById(id);
+    const fam = () => (current === "chatgpt" ? "chatgpt" : "google");
+    const toast = (msg, cls = "") => { $("toast").className = cls; $("toast").textContent = msg; };
 
-    function render() {
-      tabG.className = current === "gemini" ? "tab active-gemini" : "tab";
-      tabC.className = current === "chatgpt" ? "tab active-chatgpt" : "tab";
-      btnImp.className = current === "chatgpt" ? "primary chatgpt" : "primary";
-      hint.innerHTML =
-        current === "gemini"
-          ? "<b>Gemini bền dài hạn:</b> Mở cửa sổ <b>Chrome Ẩn danh</b> → đăng nhập Google 1 lần → xuất cookie từ <code>https://accounts.google.com/robots.txt</code> và <code>https://gemini.google.com/app</code> → nạp lần lượt cả 2 vào đây rồi đóng cửa sổ Ẩn danh (không bấm Đăng xuất)."
-          : "<b>ChatGPT + Projects:</b> Bạn có thể bấm <b>Mở cửa sổ trình duyệt trong app</b> để đăng nhập trực tiếp bằng Email/OTP (và xác minh Cloudflare nếu hiện), HOẶC nạp file cookie (<code>.txt</code> / <code>.json</code>) của <code>https://chatgpt.com</code> từ cửa sổ Ẩn danh.";
+    function badgeFor(st) {
+      if (!st) return '<span class="badge b-off">…</span>';
+      const hasCookie = current === "chatgpt" ? st.has_session_token : st.has_gemini_sid;
+      if (st.blocked_reason) return `<span class="badge b-warn">${st.blocked_reason}</span>`;
+      if (!hasCookie) return '<span class="badge b-off">Chưa đăng nhập</span>';
+      if (current !== "chatgpt" && st.session_durability && st.session_durability !== "long_lived_rotatable")
+        return '<span class="badge b-warn">Đã đăng nhập · ngắn hạn</span>';
+      return '<span class="badge b-ok">Đã đăng nhập</span>';
     }
-    render();
 
-    tabG.onclick = () => { current = "gemini"; statusEl.textContent = ""; render(); };
-    tabC.onclick = () => { current = "chatgpt"; statusEl.textContent = ""; render(); };
-    document.getElementById("btn-show").onclick = () => window.aiShellAuth.showWindow(current);
-    document.getElementById("btn-open").onclick = () => window.aiShellAuth.openExternal(current);
-    document.getElementById("btn-close").onclick = () => window.aiShellAuth.closeDialog();
-    document.getElementById("btn-file").onclick = () => document.getElementById("file-input").click();
-    document.getElementById("file-input").onchange = async (e) => {
-      const f = e.target.files[0];
-      if (f) box.value = await f.text();
-    };
-    btnImp.onclick = async () => {
-      statusEl.className = "status";
-      statusEl.textContent = `Đang nạp cookie vào persist:${current}...`;
-      try {
-        const res = await window.aiShellAuth.importCookies(current, box.value);
-        statusEl.className = res.signed_in ? "status ok" : "status err";
-        const extra =
-          current === "gemini"
-            ? res.session_durability === "long_lived_rotatable"
-              ? " (Đủ LSID — tự gia hạn dài hạn!)"
-              : " (Nên nạp thêm accounts.google.com/robots.txt để tự gia hạn)"
-            : res.blocked_reason
-              ? ` (${res.blocked_reason})`
-              : "";
-        statusEl.textContent = res.signed_in
-          ? `Đã nạp ${res.imported} cookie — Đăng nhập ${current.toUpperCase()} thành công!${extra}`
-          : `Đã nạp ${res.imported} cookie (chưa thấy phiên đăng nhập).${extra}`;
-      } catch (err) {
-        statusEl.className = "status err";
-        statusEl.textContent = String(err.message || err);
+    async function render() {
+      document.body.className = current === "chatgpt" ? "chatgpt" : "";
+      $("tab-gemini").className = current === "gemini" ? "on" : "";
+      $("tab-chatgpt").className = current === "chatgpt" ? "on" : "";
+      $("hint").innerHTML = hasChrome
+        ? "Bấm <b>Đăng nhập bằng Chrome</b> = tự động hoá đúng trick <b>Ẩn danh + accounts.google.com/robots.txt</b>: Chrome thật mở với profile tạm → bạn đăng nhập (passkey/2FA OK) → app chụp toàn bộ cookie (kể cả LSID) → đóng Chrome <b>không đăng xuất</b> &amp; xoá profile tạm → phiên chỉ còn trong app, app tự gia hạn."
+        : "<span class='err'>Không tìm thấy Chrome/Edge.</span> Cài Chrome hoặc đặt biến AI_CHROME_PATH; tạm thời dùng <b>Mở cửa sổ</b> hoặc nạp cookie thủ công.";
+
+      const all = await api.listAccounts().catch(() => null);
+      const accounts = (all && all[fam()] && all[fam()].accounts) || [{ name: "main", is_default: true }];
+      const list = $("list");
+      list.innerHTML = "";
+      $("adv-acc").innerHTML = accounts.map((a) => `<option value="${a.name}">${a.name}</option>`).join("");
+
+      for (const a of accounts) {
+        const el = document.createElement("div");
+        el.className = "acc";
+        el.innerHTML = `
+          <div>
+            <div class="name">${a.name}${a.is_default ? '<span class="badge b-def">mặc định</span>' : ""}<span class="st">${badgeFor(null)}</span></div>
+            <div class="meta">${a.label || a.email || a.partition}${a.last_used_at ? " · dùng lần cuối " + new Date(a.last_used_at).toLocaleString() : ""}</div>
+          </div>
+          <div class="actions">
+            <button class="btn pri" data-act="login" ${hasChrome ? "" : "disabled"}>Đăng nhập bằng Chrome</button>
+            <button class="btn" data-act="show">Mở cửa sổ</button>
+          </div>`;
+        list.appendChild(el);
+        api.accountStatus(current, a.name).then((st) => { el.querySelector(".st").innerHTML = badgeFor(st); }).catch(() => {});
+        el.querySelectorAll("button[data-act]").forEach((b) => (b.onclick = () => act(b, b.dataset.act, a.name)));
       }
+    }
+
+    async function act(btn, action, name) {
+      if (action === "show") return api.showWindow(current, name);
+      const buttons = document.querySelectorAll("button");
+      buttons.forEach((b) => (b.disabled = true));
+      toast(`Đang mở Chrome (profile tạm, như Ẩn danh) cho '${name}'… đăng nhập xong app tự chụp cookie qua robots.txt, đóng Chrome (không đăng xuất) và xoá profile tạm.`, "muted");
+      try {
+        const r = await api.chromeLogin(current, name);
+        toast(`✓ '${name}': đồng bộ ${r.cookies_synced} cookie trong ${(r.elapsed_ms / 1000).toFixed(1)}s${r.durable ? " (có LSID — phiên bền, app tự gia hạn)" : " ⚠ chưa có LSID, phiên có thể ngắn hạn"}.`, "ok");
+      } catch (err) {
+        toast(String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""), "err");
+      } finally {
+        buttons.forEach((b) => (b.disabled = false));
+        render();
+      }
+    }
+
+    $("tab-gemini").onclick = () => { current = "gemini"; toast(""); render(); };
+    $("tab-chatgpt").onclick = () => { current = "chatgpt"; toast(""); render(); };
+    $("btn-close").onclick = () => api.closeDialog();
+    $("btn-ext").onclick = () => api.openExternal(current);
+    $("btn-file").onclick = () => $("file-input").click();
+    $("file-input").onchange = async (e) => { const f = e.target.files[0]; if (f) $("box").value = await f.text(); };
+
+    $("btn-add").onclick = async () => {
+      const name = $("new-name").value.trim();
+      if (!name) return toast("Nhập tên tài khoản (a-z, 0-9, _ -)", "err");
+      try {
+        const r = await api.addAccount(current, name, $("new-label").value.trim());
+        $("new-name").value = ""; $("new-label").value = "";
+        await render();
+        if (hasChrome) {
+          const btn = [...document.querySelectorAll(".acc")].find((el) => el.querySelector(".name").textContent.startsWith(r.name))?.querySelector('[data-act="login"]');
+          if (btn) act(btn, "login", r.name);
+        } else {
+          toast(`Đã tạo '${r.name}'. Bấm "Mở cửa sổ" để đăng nhập.`, "ok");
+        }
+      } catch (err) { toast(String(err.message || err), "err"); }
     };
+
+    $("btn-import").onclick = async () => {
+      const acc = $("adv-acc").value;
+      toast(`Đang nạp cookie vào ${current} [${acc}]…`, "muted");
+      try {
+        const res = await api.importCookies(current, $("box").value, acc);
+        toast(res.signed_in ? `✓ Nạp ${res.imported} cookie — đăng nhập thành công.` : `Đã nạp ${res.imported} cookie nhưng chưa thấy phiên đăng nhập.`, res.signed_in ? "ok" : "err");
+        render();
+      } catch (err) { toast(String(err.message || err), "err"); }
+    };
+
+    api.chromeInfo().then((i) => { hasChrome = Boolean(i && i.chrome); render(); }).catch(() => render());
   </script>
 </body>
 </html>

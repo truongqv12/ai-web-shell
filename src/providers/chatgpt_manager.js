@@ -381,7 +381,7 @@ class ChatGPTWorkerManager {
       width: 1240,
       height: 860,
       show,
-      title: "ChatGPT Clean Shell",
+      title: this.windowTitle || "ChatGPT Clean Shell",
       webPreferences: {
         partition: this.partitionName,
         preload: path.join(__dirname, "..", "purge_preload.js"),
@@ -1359,7 +1359,9 @@ class ChatGPTWorkerManager {
       ));
 
     const dbg = webContents.debugger;
-    dbg.attach("1.3");
+    // Capture sessions may already hold the debugger: share it instead of failing / detaching it
+    const dbgWasAttached = dbg.isAttached();
+    if (!dbgWasAttached) dbg.attach("1.3");
     try {
       const { root } = await dbg.sendCommand("DOM.getDocument", { depth: -1 });
       const { nodeId } = await dbg.sendCommand("DOM.querySelector", { nodeId: root.nodeId, selector });
@@ -1367,7 +1369,7 @@ class ChatGPTWorkerManager {
       await dbg.sendCommand("DOM.setFileInputFiles", { nodeId, files: resolved });
     } finally {
       try {
-        dbg.detach();
+        if (!dbgWasAttached) dbg.detach();
       } catch {}
     }
 
@@ -2116,7 +2118,7 @@ class ChatGPTWorkerManager {
     if (elapsed < this.minIntervalMs) await delay(this.minIntervalMs - elapsed);
   }
 
-  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", project = "", chat_url = "", continue_chat = false, dry_run = false }) {
+  async _submitInternal({ prompt, mode = "chat", files = [], model = "", effort = "", project = "", chat_url = "", continue_chat = false, dry_run = false, _retryAttempt = 0 }) {
     await this._enforceCooldown();
     const t0 = Date.now();
     if (this.isUnresponsive) await this.recycleRenderer({ recreate: true, reason: "pre_task_unresponsive" });
@@ -2254,6 +2256,16 @@ class ChatGPTWorkerManager {
         200,
         "submit:chat_url"
       ).catch(() => false);
+    }
+
+    // Auto-recover if ChatGPT frontend silently hung after Send (stayed on root with no new assistant turn and no /c/<uuid>)
+    const curUrlAfterSend = wc.getURL() || "";
+    const hasServerConv = /\/c\/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(curUrlAfterSend);
+    const isSilentFrontendStall = !chat_url && !continue_chat && !project && _retryAttempt < 2 && !turnStarted && !hasServerConv;
+    if (isSilentFrontendStall) {
+      await win.loadURL(this.appUrl).catch(() => {});
+      await delay(2000);
+      return this._submitInternal({ prompt, mode, files, model, effort, project, chat_url, continue_chat, dry_run, _retryAttempt: _retryAttempt + 1 });
     }
 
     const tSubmit = Date.now();

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require("electron");
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, clipboard } = require("electron");
 const path = require("node:path");
 const { WorkerManager: GeminiWorkerManager } = require("./providers/gemini_manager");
 const { ChatGPTWorkerManager } = require("./providers/chatgpt_manager");
@@ -6,6 +6,9 @@ const { AIStudioTTSManager } = require("./providers/aistudio_tts_manager");
 const { GEMINI_APP_URL } = require("./providers/gemini_selectors");
 const { CHATGPT_HOME_URL } = require("./providers/chatgpt_selectors");
 const { startLoopbackServer } = require("./loopback_server");
+const { AccountRegistry, DEFAULT_ACCOUNT } = require("./account_registry");
+const { ProviderPool } = require("./provider_pool");
+const { loginWithChrome, findChromeExecutable } = require("./chrome_login");
 
 const LOOPBACK_PORT = Number(process.env.AI_SHELL_PORT || 19450);
 const DEFAULT_OUT_DIR =
@@ -48,26 +51,42 @@ if (!gotLock) {
     maintenanceIntervalMs: envNum("AI_MAINTENANCE_MS", 60 * 1000),
   };
 
-  const gemini = new GeminiWorkerManager(
-    "persist:gemini",
-    path.join(DEFAULT_OUT_DIR, "gemini"),
-    envNum("GEMINI_MIN_INTERVAL_MS", 4000),
-    { ...sharedOpts, appUrl: process.env.GEMINI_APP_URL_OVERRIDE || "" }
-  );
-  const chatgpt = new ChatGPTWorkerManager(
-    "persist:chatgpt",
-    path.join(DEFAULT_OUT_DIR, "chatgpt"),
-    envNum("CHATGPT_MIN_INTERVAL_MS", 3000),
-    { ...sharedOpts, appUrl: process.env.CHATGPT_APP_URL_OVERRIDE || "" }
-  );
-  const aistudio = new AIStudioTTSManager(
-    "persist:gemini",
-    path.join(DEFAULT_OUT_DIR, "tts"),
-    envNum("AISTUDIO_MIN_INTERVAL_MS", 3500),
-    { ...sharedOpts }
-  );
+  // Output dir per account: "main" keeps the legacy folder (outputs/gemini), others get outputs/gemini@<acc>
+  const outDirFor = (sub, account) => path.join(DEFAULT_OUT_DIR, account === DEFAULT_ACCOUNT ? sub : `${sub}@${account}`);
+  const titleSuffix = (account) => (account === DEFAULT_ACCOUNT ? "" : ` [${account}]`);
 
-  const providers = { gemini, chatgpt, aistudio };
+  let registry = null;
+  let pool = null;
+
+  function createPool() {
+    registry = new AccountRegistry(app.getPath("userData"));
+    pool = new ProviderPool(registry, {
+      gemini: ({ account, partition }) => {
+        const m = new GeminiWorkerManager(partition, outDirFor("gemini", account), envNum("GEMINI_MIN_INTERVAL_MS", 4000), {
+          ...sharedOpts,
+          appUrl: process.env.GEMINI_APP_URL_OVERRIDE || "",
+        });
+        m.windowTitle = `Gemini Clean Shell${titleSuffix(account)}`;
+        return m;
+      },
+      chatgpt: ({ account, partition }) => {
+        const m = new ChatGPTWorkerManager(partition, outDirFor("chatgpt", account), envNum("CHATGPT_MIN_INTERVAL_MS", 3000), {
+          ...sharedOpts,
+          appUrl: process.env.CHATGPT_APP_URL_OVERRIDE || "",
+        });
+        m.windowTitle = `ChatGPT Clean Shell${titleSuffix(account)}`;
+        return m;
+      },
+      aistudio: ({ account, partition }) => {
+        const m = new AIStudioTTSManager(partition, outDirFor("tts", account), envNum("AISTUDIO_MIN_INTERVAL_MS", 3500), { ...sharedOpts });
+        m.windowTitle = `AI Studio${titleSuffix(account)}`;
+        return m;
+      },
+    });
+    // Eagerly create default-account managers (windows stay lazy) — same behaviour as before multi-account.
+    for (const p of ["gemini", "chatgpt", "aistudio"]) pool.get(p);
+    return pool;
+  }
 
   function openSignInDialog() {
     if (signInWin && !signInWin.isDestroyed()) {
@@ -76,8 +95,8 @@ if (!gotLock) {
       return;
     }
     signInWin = new BrowserWindow({
-      width: 660,
-      height: 510,
+      width: 700,
+      height: 580,
       title: "AI Web Shell — Đăng nhập & Nạp Cookie",
       webPreferences: {
         preload: path.join(__dirname, "sign_in_preload.js"),
@@ -101,9 +120,7 @@ if (!gotLock) {
       } catch {}
       signInWin = null;
     }
-    await gemini.disposeAll();
-    await chatgpt.disposeAll();
-    await aistudio.disposeAll();
+    if (pool) await pool.disposeAll();
     if (loopback && loopback.server) {
       try {
         loopback.server.close();
@@ -121,70 +138,179 @@ if (!gotLock) {
   ipcMain.handle("shell:open-external", (_e, provider) =>
     shell.openExternal(provider === "chatgpt" ? CHATGPT_HOME_URL : GEMINI_APP_URL)
   );
-  ipcMain.handle("shell:show-provider", (_e, provider) => {
-    const mgr = providers[provider];
-    if (!mgr) throw new Error(`Unknown provider: ${provider}`);
+  ipcMain.handle("shell:show-provider", (_e, provider, account) => {
+    const mgr = pool.get(provider, account || "");
     mgr.ensureMainWindow({ show: true });
-    return { ok: true };
+    return { ok: true, provider, account: mgr.accountName };
   });
-  ipcMain.handle("shell:import-cookies", async (_e, provider, rawInput) => {
-    const mgr = providers[provider];
-    if (!mgr) throw new Error(`Unknown provider: ${provider}`);
-    return mgr.importCookies(rawInput, true);
+  ipcMain.handle("shell:import-cookies", async (_e, provider, rawInput, account) => {
+    const mgr = pool.get(provider, account || "");
+    const res = await mgr.importCookies(rawInput, true);
+    return { ...res, account: mgr.accountName };
+  });
+  ipcMain.handle("shell:list-accounts", () => registry.list());
+  ipcMain.handle("shell:add-account", (_e, provider, name, label) => {
+    const r = registry.add(provider, name, { label: label || "" });
+    rebuildTrayMenu();
+    return r;
+  });
+  ipcMain.handle("shell:chrome-info", () => ({ chrome: findChromeExecutable() || "" }));
+  ipcMain.handle("shell:chrome-login", async (_e, provider, account) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const acc = registry.resolve(p, account || "");
+    const mgr = pool.get(p, acc.name);
+    const r = await loginWithChrome({
+      family: acc.family,
+      account: acc.name,
+      importCookies: (cookies) => mgr.importCookies(cookies, true),
+    });
+    registry.touch(p, acc.name);
+    return r;
+  });
+  ipcMain.handle("shell:account-status", async (_e, provider, account) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const mgr = pool.get(p, account || "");
+    const st = await mgr.getStatus().catch((err) => ({ ok: false, error: String(err && err.message ? err.message : err) }));
+    const { memory: _m, ...slim } = st || {};
+    return { account: mgr.accountName, ...slim };
   });
   ipcMain.on("shell:close-sign-in", () => {
     if (signInWin && !signInWin.isDestroyed()) signInWin.close();
   });
 
   app.on("child-process-gone", (_event, details) => {
-    gemini.recordChildProcessGone(details);
-    chatgpt.recordChildProcessGone(details);
-    aistudio.recordChildProcessGone(details);
+    if (!pool) return;
+    pool.forEach((mgr) => {
+      try {
+        mgr.recordChildProcessGone(details);
+      } catch {}
+    });
   });
 
   app.on("second-instance", (_event, argv) => {
     if (!argv.includes("--hidden")) openSignInDialog();
   });
 
-  app.whenReady().then(async () => {
-    const icon = nativeImage.createFromPath(path.join(path.dirname(__dirname), "assets", "icon.png"));
-    tray = new Tray(icon);
-    tray.setToolTip("AI Web Shell (Gemini Ultra + ChatGPT Projects)");
+  function applyAutostart(enabled) {
+    try {
+      if (process.platform === "win32" || process.platform === "darwin") {
+        app.setLoginItemSettings({ openAtLogin: Boolean(enabled), args: ["--hidden"] });
+      }
+    } catch {}
+  }
+
+  function rebuildTrayMenu() {
+    if (!tray || tray.isDestroyed() || !registry) return;
+    const accounts = registry.list();
+    const oaiCfg = loopback && loopback.openai ? loopback.openai.store.getConfig() : { enabled: true, autostart: false };
+    const accountSubmenu = (provider, family) =>
+      accounts[family].accounts.map((a) => ({
+        label: `${a.name}${a.label ? ` (${a.label})` : ""}${a.is_default ? "  ★" : ""}`,
+        submenu:
+          provider === "aistudio"
+            ? [
+                {
+                  label: "Show Chat Window",
+                  click: () => {
+                    const win = pool.get("aistudio", a.name).chat._window();
+                    win.show();
+                    win.focus();
+                  },
+                },
+                { label: "Show TTS Window", click: () => pool.get("aistudio", a.name).ensureMainWindow({ show: true }) },
+                {
+                  label: "Hide to Tray",
+                  click: () => {
+                    const mgr = pool.peek("aistudio", a.name);
+                    mgr?.hideMainWindow();
+                    if (mgr?._chat?.chatWindow && !mgr._chat.chatWindow.isDestroyed()) mgr._chat.chatWindow.hide();
+                  },
+                },
+              ]
+            : [
+                { label: "Show Window", click: () => pool.get(provider, a.name).ensureMainWindow({ show: true }) },
+                { label: "Hide to Tray", click: () => pool.peek(provider, a.name)?.hideMainWindow() },
+              ],
+      }));
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: "Sign In / Import Cookies (Gemini & ChatGPT)", click: () => openSignInDialog() },
         { type: "separator" },
-        { label: "Show Gemini Window", click: () => gemini.ensureMainWindow({ show: true }) },
-        { label: "Hide Gemini to Tray", click: () => gemini.hideMainWindow() },
-        { label: "Show ChatGPT Window", click: () => chatgpt.ensureMainWindow({ show: true }) },
-        { label: "Hide ChatGPT to Tray", click: () => chatgpt.hideMainWindow() },
+        {
+          label: `OpenAI API: ${oaiCfg.enabled ? "ON" : "OFF"} (127.0.0.1:${LOOPBACK_PORT}/v1)`,
+          type: "checkbox",
+          checked: Boolean(oaiCfg.enabled),
+          click: (item) => {
+            if (loopback && loopback.openai) {
+              loopback.openai.store.setConfig({ enabled: Boolean(item.checked) });
+              rebuildTrayMenu();
+            }
+          },
+        },
+        {
+          label: "Copy OpenAI API Key",
+          click: () => {
+            if (loopback && loopback.openai) {
+              clipboard.writeText(loopback.openai.store.ensureKey());
+            }
+          },
+        },
+        {
+          label: "Start with Windows (Hidden in Tray)",
+          type: "checkbox",
+          checked: Boolean(oaiCfg.autostart),
+          click: (item) => {
+            const on = Boolean(item.checked);
+            if (loopback && loopback.openai) loopback.openai.store.setConfig({ autostart: on });
+            applyAutostart(on);
+            rebuildTrayMenu();
+          },
+        },
+        { type: "separator" },
+        { label: "Gemini Accounts", submenu: accountSubmenu("gemini", "google") },
+        { label: "AI Studio Accounts", submenu: accountSubmenu("aistudio", "google") },
+        { label: "ChatGPT Accounts", submenu: accountSubmenu("chatgpt", "chatgpt") },
         { type: "separator" },
         {
           label: "Warm Up Gemini + ChatGPT (Keep Ready)",
           click: () => {
-            gemini.warmUp().catch(() => {});
-            chatgpt.warmUp().catch(() => {});
+            pool.get("gemini").warmUp().catch(() => {});
+            pool.get("chatgpt").warmUp().catch(() => {});
           },
         },
         {
           label: "Evict All Idle Renderers (Min RAM, Keep Login)",
           click: () => {
-            gemini.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
-            chatgpt.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
-            aistudio.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {});
+            pool.forEach((mgr) => mgr.purgeMemory({ clearHttpCache: true, evict: true }).catch(() => {}));
           },
         },
         { label: "Quit (Flush All Cookies & Exit)", click: () => gracefulQuit() },
       ])
     );
+  }
+
+  app.whenReady().then(async () => {
+    createPool();
+
+    const icon = nativeImage.createFromPath(path.join(path.dirname(__dirname), "assets", "icon.png"));
+    tray = new Tray(icon);
+    tray.setToolTip("AI Web Shell (Gemini Ultra + AI Studio + ChatGPT — multi-account)");
 
     loopback = await startLoopbackServer({
       port: LOOPBACK_PORT,
       userDataDir: app.getPath("userData"),
-      providers,
-      getUnifiedMemory: () => gemini.getMemoryMetrics(),
+      outDir: DEFAULT_OUT_DIR,
+      pool,
+      registry,
+      getUnifiedMemory: () => pool.get("gemini").getMemoryMetrics(),
       onQuit: () => gracefulQuit(),
+      onAccountsChanged: () => rebuildTrayMenu(),
+      onOpenAIConfigChanged: (cfg) => {
+        applyAutostart(cfg.autostart);
+        rebuildTrayMenu();
+      },
     });
+    rebuildTrayMenu();
 
     // True Lazy-Load: when started with --hidden, open ZERO renderers until a provider is actually called!
     if (!START_HIDDEN) {

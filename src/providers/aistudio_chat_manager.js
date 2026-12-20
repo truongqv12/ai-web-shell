@@ -461,16 +461,22 @@ class AIStudioChat {
     const win = this._window();
     const wc = win.webContents;
     const cur = wc.getURL();
+    const prevNavGen = this._navGen;
     const navGen = ++this._navGen;
 
-    // Where to send: explicit chat_url > continue current/last chat > fresh chat with the model preselected.
+    // Where to send: explicit chat_url > live in-memory chat matching expected_nav_gen > continue current/last chat > fresh chat.
     let target = NEW_CHAT_URL + (modelId ? `?model=${encodeURIComponent(modelId)}` : "");
     const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || this._lastChatUrl || "" : "");
     if (continueUrl) target = continueUrl;
     const onTarget = continueUrl ? cur.replace(/\/$/, "") === continueUrl.replace(/\/$/, "") : false;
+    const sameLiveTurn =
+      Boolean(opts.continue_chat && opts.expected_nav_gen && prevNavGen === opts.expected_nav_gen) &&
+      /aistudio\.google\.com\/prompts\//.test(cur);
     const keepCurrent =
       attemptNo === 0 &&
-      ((opts.continue_chat && !opts.chat_url && /aistudio\.google\.com\/prompts\/(?!new_chat)/.test(cur)) || onTarget);
+      (sameLiveTurn ||
+        (opts.continue_chat && !opts.chat_url && /aistudio\.google\.com\/prompts\/(?!new_chat)/.test(cur)) ||
+        onTarget);
     if (!keepCurrent) {
       this._appliedSettings = null;
       await this._load(wc, target);
@@ -583,6 +589,7 @@ class AIStudioChat {
       files: Array.isArray(input.files) ? input.files.filter(Boolean) : [],
       chat_url: input.chat_url || "",
       continue_chat: Boolean(input.continue_chat),
+      expected_nav_gen: Number(input.expected_nav_gen || 0),
       retries: Math.max(0, Math.min(5, Number(input.retries ?? 2))),
       rpcTimeoutMs: Math.max(30, Number(input.rpc_timeout_sec || 900)) * 1000,
       tag: input.tag || "",

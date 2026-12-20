@@ -172,6 +172,7 @@ class AIStudioChat {
       shell.openExternal(url).catch(() => {});
       return { action: "deny" };
     });
+    win.webContents.on("will-prevent-unload", (e) => e.preventDefault());
     win.webContents.on("render-process-gone", () => {
       if (this.chatWindow === win) this.chatWindow = null;
       try {
@@ -239,12 +240,22 @@ class AIStudioChat {
 
   async _load(wc, url) {
     if (this._windowReady) await this._windowReady;
+    const cur = wc.getURL() || "";
+    // Stamp old doc so _waitFor never matches a stale promptBox before navigation replaces the page.
+    if (cur && cur !== "about:blank") {
+      await wc.executeJavaScript("window.__aiwsOldDoc = true;", true).catch(() => {});
+    }
+    // If navigating to the exact same URL (e.g. new_chat?model=gemini-helium right after an unsaved turn),
+    // hop through about:blank (~20ms) so Chromium performs a guaranteed fresh load instead of a no-op.
+    if (cur && cur.replace(/\/$/, "") === String(url).replace(/\/$/, "")) {
+      await Promise.race([wc.loadURL("about:blank").catch(() => {}), delay(3000)]);
+    }
     // loadURL can stay pending on long-polling SPAs; the prompt-box wait below is the real readiness check.
     await Promise.race([wc.loadURL(url).catch(() => {}), delay(30000)]);
     if (/accounts\.google\.com/.test(wc.getURL())) {
       throw new AIStudioError("AUTH_REQUIRED", `AI Studio redirected to Google sign-in. Run: ai-cli login gemini ${this.owner.accountName || ""}`.trim());
     }
-    await this._waitFor(wc, `$q('promptBox')`, 30000, "prompt box");
+    await this._waitFor(wc, `!window.__aiwsOldDoc && Boolean($q('promptBox'))`, 30000, "prompt box");
   }
 
   async _setThinking(wc, label) {

@@ -1,19 +1,27 @@
 <p align="center">
-  <img src="assets/icon.png" alt="" width="72" height="72">
+  <img src="assets/readme-cover.png" alt="A terminal connecting several provider routes to coding clients" width="880">
 </p>
 
 <h1 align="center">AI Web Shell</h1>
 
-<p align="center"><strong>A portable Windows CLI and local AI gateway for AI Studio, Gemini Web, and ChatGPT Web.</strong></p>
+<p align="center"><strong>Connect OpenCode, Hermes Agent, and Pi to your AI accounts on Windows.</strong></p>
 
 <p align="center">
-  <a href="https://github.com/truongqv12/ai-web-shell/releases/latest">Download for Windows</a> ·
-  <a href="#choose-a-provider-and-model">Choose a model</a> ·
-  <a href="#connect-a-coding-client">Connect a client</a> ·
-  <a href="docs/pi.md">Pi setup</a>
+  <a href="https://github.com/truongqv12/ai-web-shell/releases/latest"><strong>Download for Windows</strong></a> ·
+  <a href="#client-integrations">Connect a client</a> ·
+  <a href="#choose-a-provider-and-model">Explore provider and model routing</a>
 </p>
 
-AI Web Shell gives AI coding clients and PowerShell scripts a common entry point to the web AI accounts you already use. Run a task directly with `ai-cli`, or connect an OpenAI-compatible client to the local gateway and select the provider, model, thinking level, and account per request. The portable release runs from the Windows system tray and needs no separate Node.js or Python installation.
+AI Web Shell is a portable Windows CLI and local OpenAI-compatible gateway for **Google AI Studio**, **Gemini Web**, and **ChatGPT Web**. Connect a client once, then select the provider, model, thinking level, and signed-in account for each request. Use `ai-cli` directly for scripting, speech synthesis, and provider features such as Projects and media generation.
+
+## Client integrations
+
+| Client | Setup |
+| --- | --- |
+| **OpenCode** | [Configure a custom Chat Completions provider](docs/clients.md#opencode) |
+| **Hermes Agent** | [Add AI Web Shell as a custom endpoint](docs/clients.md#hermes-agent) |
+| **Pi** | [Register models and configure the local key lookup](docs/pi.md) |
+| **Cline, Roo Code, Continue, and SDKs** | [Use the common OpenAI-compatible endpoint](#connect-a-coding-client) |
 
 ## Quick start
 
@@ -30,6 +38,8 @@ AI Web Shell gives AI coding clients and PowerShell scripts a common entry point
    ```powershell
    ai-cli aistudio run --model helium --effort low --out-md result.md "Reply with PONG."
    ```
+
+The portable release runs from the Windows system tray and needs no separate Node.js or Python installation.
 
 <details>
 <summary>PowerShell installer and upgrade notes</summary>
@@ -81,7 +91,7 @@ In a client that supports **OpenAI Chat Completions** and a custom base URL, set
 | API key | The local gateway key from `ai-cli openai key`. Keep it in your client's credential store. |
 | Model ID | Start with `aistudio/neon`, or choose an ID from authenticated `GET /v1/models`. |
 
-Use the [Pi setup guide](docs/pi.md) for a verified Windows configuration. The same connection settings apply to custom OpenAI-compatible providers in clients such as OpenCode, Cline, Roo Code, and Continue. Client setup screens differ. Use `ai-cli openai autostart on` if you want the gateway available at Windows sign-in.
+Follow the client-specific steps for [OpenCode](docs/clients.md#opencode), [Hermes Agent](docs/clients.md#hermes-agent), or [Pi](docs/pi.md). Use `ai-cli openai autostart on` if you want the gateway available at Windows sign-in.
 
 The gateway handles chat completions, SSE streaming, usage reporting, structured output, and prompt-based tool calls. AI Studio can reuse the current conversation for follow-up turns; the gateway can rotate eligible AI Studio accounts on quota errors. Cross-provider fallback is opt-in through `X-AI-Fallback` or `ai-cli openai fallback`.
 

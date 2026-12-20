@@ -123,6 +123,10 @@ function parseArgs(argv) {
     else if (a === "--no-bundles") opts.noBundles = true;
     else if (a === "--live") opts.live = true;
     else if (a === "--system") opts.system = argv[++i];
+    else if (a === "--retries") opts.retries = Number(argv[++i]);
+    else if (a === "--fallback") opts.fallback = argv[++i];
+    else if (a === "--all") opts.all = true;
+    else if (a === "--refresh") opts.refresh = true;
     else if (a === "--grounding") opts.grounding = true;
     else if (a === "--no-grounding") opts.grounding = false;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
@@ -321,8 +325,14 @@ Setup, Reverse-Engineering & Real Tests:
                                                    sign in -> robots.txt snapshot incl. LSID -> Chrome closed WITHOUT logout
                                                    -> profile wiped -> session lives only in the app (--create = add account)
   aistudio run "<prompt>" [--model neon|helium|hydrogen|gemini-4-neon] [--effort minimal|low|medium|high|xhigh]
-               [--system "..."] [--grounding|--no-grounding] [--chat-url u | -c]
+               [--system "..."] [--grounding|--no-grounding] [--chat-url u | -c] [-f file ...] [--retries 2]
                                                    AI Studio Playground chat, no API key (Pro/Ultra subscription tier)
+  aistudio submit ... | collect --job-id <id> [--timeout s] | read <chat_url>
+                                                   Async job: a timed-out collect keeps the job running (resume later)
+  aistudio models [--all] [--refresh]              Live model list (ListModels RPC) — use any id with --model
+  aistudio doctor                                  Check every UI selector on the live page (after a UI change)
+  <provider> run ... --fallback aistudio,gemini,chatgpt
+                                                   On a hard error (quota/auth/UI), re-run the prompt on the next provider
   <gemini|chatgpt|aistudio> capture start [--url u] [--no-bundles]
   <gemini|chatgpt|aistudio> capture stop           Record API/RPC calls + JS bundles (secrets redacted) for analysis
   selftest [--provider p] [--account a] [--live] [--out-md report.md]
@@ -519,8 +529,23 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const q = `?limit=${encodeURIComponent(opts.limit || 20)}&offset=${encodeURIComponent(opts.offset || 0)}`;
       return call("GET", `${api}/chats${q}`, null, 30000);
     }
+    case "models": {
+      if (provider !== "aistudio") throw new Error("Model listing is supported on 'aistudio' (Gemini/ChatGPT: see --help model aliases)");
+      await ensureShellRunning(true);
+      const q = `${api}/models?${opts.all ? "all=1&" : ""}${opts.refresh ? "refresh=1" : ""}`;
+      const res = await call("GET", q, null, 90000);
+      if (res && Array.isArray(res.models) && !opts.json) {
+        res.models = res.models.map((m) => ({ id: m.id, name: m.name, input_tokens: m.input_tokens, output_tokens: m.output_tokens }));
+      }
+      return res;
+    }
+    case "doctor": {
+      if (provider !== "aistudio") throw new Error("doctor is currently implemented for 'aistudio'");
+      await ensureShellRunning(true);
+      return call("POST", `${api}/doctor`, {}, 90000);
+    }
     case "read": {
-      if (provider !== "chatgpt" && provider !== "gemini") throw new Error("Conversation read is supported on 'chatgpt' and 'gemini' providers");
+      if (!["chatgpt", "gemini", "aistudio"].includes(provider)) throw new Error("Conversation read is supported on 'chatgpt', 'gemini' and 'aistudio' providers");
       const rawTarget = opts.chatUrl || positional[0] || "";
       if (!rawTarget) throw new Error(`Usage: ai-cli ${provider} read <tag|chat_url|id> [--tag <name>] [--out-md file.md]`);
       const target = resolveChatTarget(rawTarget);
@@ -628,6 +653,9 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           continue_chat: Boolean(opts.continueChat),
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
+          system: opts.system || "",
+          grounding: opts.grounding === undefined ? null : opts.grounding,
+          retries: opts.retries,
         },
         120000
       );
@@ -685,9 +713,22 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           auto_approve: opts.noAutoApprove ? false : true,
           system: opts.system || "",
           grounding: opts.grounding === undefined ? null : opts.grounding,
+          retries: opts.retries,
         },
         (tSec + 180) * 1000
-      );
+      ).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+      // Cross-provider failover (--fallback aistudio,gemini,chatgpt): on a hard error (not a timeout —
+      // timed-out jobs keep running and are resumable), retry the same prompt on the next provider.
+      const chain = String(opts.fallback || "").split(",").map((x) => x.trim().toLowerCase()).filter((x) => x && x !== provider);
+      if (!opts.dryRun && res && res.ok === false && !res.timed_out && chain.length) {
+        const [next, ...rest] = chain;
+        if (!["gemini", "chatgpt", "aistudio"].includes(next)) throw new Error(`Unknown --fallback provider '${next}'`);
+        const fb = await runProviderCmd(next, "run", positional, { ...opts, model: undefined, effort: undefined, account: undefined, chatUrl: "", continueChat: false, fallback: rest.join(",") });
+        return { ...fb, failover: [{ provider, error: res.error || res.error_code }, ...(fb.failover || [])] };
+      }
+      if (res && res.ok === false && !opts.dryRun && !res.timed_out && !chain.length && /Shell HTTP|ERROR|EXHAUSTED|REQUIRED/.test(res.error || "")) {
+        throw new Error(res.error);
+      }
       if (!opts.dryRun) rememberSessionAccount(provider, res, opts.tag || "");
       let enriched = packMeta ? { ...res, pack_meta: packMeta } : res;
       if (autoAttachMeta) enriched = { ...enriched, prompt_auto_attached: autoAttachMeta };
@@ -741,6 +782,9 @@ async function runSelfTest(opts) {
       await step(`gemini@${name}:warm+login`, () => httpJson("POST", "/api/gemini/warm", { account: name }, 60000), (r) => r && r.ok !== false);
       await step(`gemini@${name}:status`, () => httpJson("GET", `/api/gemini/health${q}`, null, 15000), (r) => r && r.signed_in && !r.blocked_reason);
     }
+    if (want === "all" || want === "aistudio") {
+      await step(`aistudio@${name}:doctor`, () => httpJson("POST", "/api/aistudio/doctor", { account: name }, 60000), (r) => r && r.ok !== false && (!r.broken || r.broken.length === 0));
+    }
     if (opts.live) {
       if (want !== "aistudio") {
         await step(
@@ -755,6 +799,11 @@ async function runSelfTest(opts) {
         );
       }
       if (want === "all" || want === "aistudio") {
+        await step(
+          `aistudio@${name}:chat(PONG)`,
+          () => httpJson("POST", "/api/aistudio/run", { account: name, prompt: "Reply with exactly one word: PONG", model: "helium", effort: "low", timeout_sec: 120 }, 240000),
+          (r) => r && /PONG/i.test(String(r.text || ""))
+        );
         await step(
           `aistudio@${name}:tts`,
           () => httpJson("POST", "/api/aistudio/tts", { account: name, text: "Xin chào", output_path: path.join(tmpDir, `aistudio_${name}.wav`), timeout_sec: 120 }, 240000),
@@ -900,17 +949,37 @@ async function main() {
       }
       case "fetch": {
         const query = opts.chatUrl || opts.jobId || positional[0] || "";
-        if (!query) throw new Error("Usage: ai-cli fetch <job_id|chat_url|uuid> [--provider chatgpt|gemini] [--mode ...] [--out-md file.md] [--timeout 180]");
+        if (!query) throw new Error("Usage: ai-cli fetch <job_id|chat_url|uuid> [--provider chatgpt|gemini|aistudio] [--mode ...] [--out-md file.md] [--timeout 180]");
         const rec = findSession(query);
         let provider = (opts.provider || (rec && rec.provider) || "").toLowerCase();
         const chatUrl = (rec && rec.chat_url) || (query.startsWith("http") ? query : "");
         if (!provider) {
-          if (chatUrl.includes("gemini.google.com")) provider = "gemini";
+          if (chatUrl.includes("aistudio.google.com")) provider = "aistudio";
+          else if (chatUrl.includes("gemini.google.com")) provider = "gemini";
           else provider = "chatgpt";
         }
         const mode = opts.mode || (rec && rec.mode) || "chat";
         const fetchAccount = opts.account || (rec && rec.account) || "";
         await ensureShellRunning(true);
+
+        // AI Studio: if given a /prompts/<id> URL with no active job_id, read directly; otherwise collect and fall back to read
+        if (provider === "aistudio") {
+          const jid = (rec && rec.job_id) || opts.jobId || (!query.startsWith("http") ? query : "");
+          const tSec = Number(opts.timeoutSec || 180);
+          if (jid) {
+            const colRes = await httpJson("POST", "/api/aistudio/collect", { job_id: jid, timeout_sec: tSec, account: fetchAccount }, (tSec + 180) * 1000).catch((e) => ({ ok: false, error: e.message }));
+            if (colRes && (colRes.ok || colRes.timed_out || !chatUrl)) {
+              out = maybeWriteOutMd(colRes, opts.outMd);
+              break;
+            }
+          }
+          if (chatUrl) {
+            const readRes = await httpJson("POST", "/api/aistudio/read", { chat_url: chatUrl, account: fetchAccount }, 60000);
+            out = maybeWriteOutMd({ ...readRes, fetched_via: "aistudio_read" }, opts.outMd);
+            break;
+          }
+          throw new Error(`Could not resolve AI Studio job or chat_url for '${query}'`);
+        }
 
         // Fast Hybrid API path for ChatGPT non-deep_research/non-image chats
         if (provider === "chatgpt" && mode !== "deep_research" && mode !== "image") {

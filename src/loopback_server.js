@@ -266,6 +266,13 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
         const present = await mgr.hasCookie(u.searchParams.get("domain") || "", u.searchParams.get("name") || "");
         return sendJsonAcc(res, 200, { ok: true, provider: providerName, present });
       }
+      if (req.method === "GET" && subPath === "/models" && typeof mgr.listModels === "function") {
+        const u = new URL(req.url, `http://127.0.0.1:${port}`);
+        return sendJsonAcc(res, 200, await mgr.listModels({ refresh: u.searchParams.get("refresh") === "1", all: u.searchParams.get("all") === "1" }));
+      }
+      if (req.method === "POST" && subPath === "/doctor" && typeof mgr.doctor === "function") {
+        return sendJsonAcc(res, 200, await mgr.doctor());
+      }
       if (req.method === "GET" && subPath === "/projects" && typeof mgr.listProjects === "function") {
         return sendJsonAcc(res, 200, await mgr.listProjects());
       }

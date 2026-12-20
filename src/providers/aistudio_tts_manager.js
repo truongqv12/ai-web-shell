@@ -307,7 +307,7 @@ class AIStudioTTSManager {
   }
 
   listJobs() {
-    return [];
+    return this._chat ? this._chat.listJobs() : [];
   }
 
   async listVoices({ lang = "", query = "", limit = 60 } = {}) {
@@ -955,26 +955,49 @@ class AIStudioTTSManager {
     return this._chat;
   }
 
-  async runTask(body = {}) {
-    if (body.dry_run) return { ok: true, provider: "aistudio", dry_run: true, would_send: { model: body.model || null, effort: body.effort || null } };
+  _chatInput(body) {
     const mode = String(body.mode || "chat").toLowerCase();
     if (mode !== "chat") throw new Error(`AI Studio supports mode 'chat' only (got '${mode}')`);
-    return this.chat.run({
+    return {
       prompt: body.prompt,
       model: body.model,
       effort: body.effort,
       system: body.system || "",
       grounding: body.grounding,
+      files: body.files || [],
       chat_url: body.chat_url || "",
       continue_chat: Boolean(body.continue_chat),
+      retries: body.retries,
+      rpc_timeout_sec: body.rpc_timeout_sec,
       timeout_sec: body.timeout_sec,
-      files: body.files || [],
-    });
+      tag: body.tag || "",
+    };
+  }
+
+  async runTask(body = {}) {
+    if (body.dry_run) return { ok: true, provider: "aistudio", dry_run: true, would_send: { model: body.model || null, effort: body.effort || null, files: body.files || [] } };
+    return this.chat.run(this._chatInput(body));
   }
 
   async submitTask(body = {}) {
-    // AI Studio answers in one RPC; "submit" just runs synchronously.
-    return this.runTask(body);
+    if (body.dry_run) return this.runTask(body);
+    return this.chat.submit(this._chatInput(body));
+  }
+
+  async collectJob(body = {}) {
+    return this.chat.collect({ job_id: body.job_id || "", timeout_sec: body.timeout_sec });
+  }
+
+  async readConversation(chatUrl) {
+    return this.chat.read(chatUrl);
+  }
+
+  async listModels(opts = {}) {
+    return this.chat.listModels(opts);
+  }
+
+  async doctor() {
+    return this.chat.doctor();
   }
 
   async disposeAll() {

@@ -33,7 +33,10 @@ function extractConversationId(urlOrId) {
   const m = s.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/i);
   if (m) return m[1];
   const gm = s.match(/\/app\/([a-zA-Z0-9_-]{8,})/);
-  return gm ? gm[1] : "";
+  if (gm) return gm[1];
+  // AI Studio saved prompt: https://aistudio.google.com/prompts/<driveFileId>
+  const am = s.match(/\/prompts\/(?!new_chat)([a-zA-Z0-9_-]{16,})/);
+  return am ? am[1] : "";
 }
 
 function upsertSession(entry, storePath = getDefaultStorePath()) {
@@ -57,7 +60,7 @@ function upsertSession(entry, storePath = getDefaultStorePath()) {
   const idx = list.findIndex(
     (x) =>
       (entry.job_id && x.job_id === entry.job_id) ||
-      (entry.chat_url && (entry.chat_url.includes("/c/") || entry.chat_url.includes("/app/")) && x.chat_url === entry.chat_url) ||
+      (entry.chat_url && (entry.chat_url.includes("/c/") || entry.chat_url.includes("/app/") || entry.chat_url.includes("/prompts/")) && x.chat_url === entry.chat_url) ||
       (convId && x.conversation_id && x.conversation_id === convId)
   );
   const merged = {

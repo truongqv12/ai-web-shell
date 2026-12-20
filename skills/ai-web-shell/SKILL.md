@@ -158,15 +158,20 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 | --- | --- |
 | Quick chat (fast model) | `& $AI aistudio run --model helium --effort low "Prompt"` |
 | Strong reasoning | `& $AI aistudio run --model hydrogen --effort high --prompt-file brief.txt` |
+| Attach files (text, code, images, PDF, audio, video) | `& $AI aistudio run -f spec.md -f mockup.png --model helium "Review"` |
 | System instructions / grounding | `& $AI aistudio run --system "You are..." --grounding "Prompt"` *(or `--no-grounding`)* |
 | Follow-up in the same chat | `& $AI aistudio run -c "Follow-up"` or `--chat-url "<chat_url from previous result>"` |
+| Async submit → collect / read | `& $AI aistudio submit "..."` → `& $AI aistudio collect --job-id <id> [-t 600]` · `& $AI aistudio read "<chat_url>"` |
+| List live models / check UI selectors | `& $AI aistudio models [--all] [--refresh]` · `& $AI aistudio doctor` |
+| Retry & cross-provider failover | `& $AI aistudio run "..." --retries 2 --fallback gemini,chatgpt` |
 | Another Google account | `& $AI aistudio run --account work "Prompt"` |
 
-- **Models**: `neon` (gemini-4-neon) | `helium` (gemini-helium) | `hydrogen` (gemini-4-hydrogen) | `carbon` | any full id (`gemini-flash-latest`, ...). Empty = AI Studio default.
+- **Models**: `neon` (`gemini-4-neon`) | `helium` (`gemini-helium`) | `hydrogen` (`gemini-4-hydrogen`) | `carbon` (`gemini-4-carbon`) | any full id from `ai-cli aistudio models` (51 total, 15 chat models). Empty = AI Studio default.
 - **Effort** (Thinking level): `minimal` | `low` | `medium` | `high` | `xhigh` — falls back to the nearest level a model supports (e.g. Neon has no Minimal → Low).
-- **Result JSON**: `text`, `usage` (prompt/output/thought tokens), `subscription_tier` (`TIER2` = request billed to the Google AI subscription, `billing: "google-ai-subscription"`), `chat_url`, `rpc_ms`.
-- **How it works**: the page submits `MakerSuiteService/GenerateContent` itself (keeps the per-request anti-abuse token valid); the shell reads the raw JSPB response via DevTools protocol → exact text, no DOM scraping. Typical: 3–10 s on helium/low, ~60 s on hydrogen/high.
-- Text only for now (`--file` not supported; long prompts are sent inline).
+- **Files (`-f` / `--file`)**: attached via `DOM.setFileInputFiles`; AI Studio uploads them to the account's **Google Drive** (`Google AI Studio` folder), auto-acknowledges the one-time media terms dialog, and waits until token chips finish loading.
+- **Result JSON**: `text`, `usage` (prompt/output/thought tokens), `subscription_tier` (`TIER2` = request billed to the Google AI subscription, `billing: "google-ai-subscription"`), `chat_url` (`/prompts/<id>`), `rpc_ms`, `attempts`.
+- **Timeout & Recovery**: `collect` on timeout returns `{ ok: false, timed_out: true, status: "in_progress", resume_hint }` while the job keeps running; `ai-cli fetch <job_id|chat_url>` works uniformly across `aistudio`, `gemini`, and `chatgpt`.
+- **UI-change resilience**: selectors live in `src/providers/aistudio_selectors.js` with ordered fallbacks; hot-fix without rebuilding via `%APPDATA%\ai-web-shell\selectors.override.json` (`{ "aistudio": { "<key>": ["..."] } }`), and diagnose with `ai-cli aistudio doctor`. Answers are read from the `GenerateContent` RPC (not the DOM).
 
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 

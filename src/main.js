@@ -1,4 +1,5 @@
 const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, clipboard } = require("electron");
+const fs = require("node:fs");
 const path = require("node:path");
 const { WorkerManager: GeminiWorkerManager } = require("./providers/gemini_manager");
 const { ChatGPTWorkerManager } = require("./providers/chatgpt_manager");
@@ -9,6 +10,22 @@ const { startLoopbackServer } = require("./loopback_server");
 const { AccountRegistry, DEFAULT_ACCOUNT } = require("./account_registry");
 const { ProviderPool } = require("./provider_pool");
 const { loginWithChrome, findChromeExecutable } = require("./chrome_login");
+
+function logCrash(tag, err) {
+  try {
+    const dir = app.getPath("userData");
+    fs.mkdirSync(dir, { recursive: true });
+    const fp = path.join(dir, "crash.log");
+    try {
+      if (fs.existsSync(fp) && fs.statSync(fp).size > 512 * 1024) fs.truncateSync(fp, 0);
+    } catch {}
+    const msg = err instanceof Error ? err.stack || err.message : typeof err === "object" ? JSON.stringify(err) : String(err);
+    fs.appendFileSync(fp, `[${new Date().toISOString()}] [${tag}] ${msg}\n`, "utf-8");
+  } catch {}
+}
+
+process.on("uncaughtException", (err) => logCrash("uncaughtException", err));
+process.on("unhandledRejection", (reason) => logCrash("unhandledRejection", reason));
 
 const LOOPBACK_PORT = Number(process.env.AI_SHELL_PORT || 19450);
 const DEFAULT_OUT_DIR =
@@ -179,6 +196,7 @@ if (!gotLock) {
   });
 
   app.on("child-process-gone", (_event, details) => {
+    if (details && details.reason !== "clean-exit") logCrash("child-process-gone", details);
     if (!pool) return;
     pool.forEach((mgr) => {
       try {

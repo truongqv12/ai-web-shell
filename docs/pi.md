@@ -47,7 +47,7 @@ In `~/.pi/agent/models.json`, add the provider below. If the file already exists
 }
 ```
 
-Pi resolves the key from AI Web Shell's existing file at startup, so terminals opened before setup can also launch Pi. Keep the API bound to localhost. The file and its contents should stay on your machine. See [Pi's model configuration reference](https://docs.pi.dev/latest/models-configuration) for supported fields and credential sources.
+Pi looks up the key in AI Web Shell's existing file, so terminals opened before setup can also launch Pi. Keep the API bound to localhost. The file and its contents should stay on your machine. See [Pi's model configuration reference](https://docs.pi.dev/latest/models-configuration) for supported fields and credential sources.
 
 ```powershell
 pi --list-models ai-web-shell

@@ -127,6 +127,7 @@ function parseArgs(argv) {
     else if (a === "--fallback") opts.fallback = argv[++i];
     else if (a === "--all") opts.all = true;
     else if (a === "--refresh") opts.refresh = true;
+    else if (a === "--rotate") opts.rotate = true;
     else if (a === "--grounding") opts.grounding = true;
     else if (a === "--no-grounding") opts.grounding = false;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
@@ -347,6 +348,13 @@ Global Commands:
   metrics                                          Full process-tree RAM breakdown
   purge [--provider all|gemini|chatgpt|aistudio] [--http-cache] [--evict]
   quit                                             Flush all cookies & exit cleanly (0 MB RAM)
+
+OpenAI-Compatible API (http://127.0.0.1:19450/v1 — for Cline, Roo Code, OpenCode, Continue, Cursor, SDKs):
+  openai status                                    Show base_url, persistent API key, enabled state & quota cooldowns
+  openai start | stop                              Enable or disable /v1/* endpoints (without quitting shell)
+  openai key [--rotate]                            Print persistent API key (or generate a new one)
+  openai autostart <on|off>                        Toggle Start with Windows (hidden in Tray)
+  openai fallback <gemini,chatgpt|none>            Set default cross-provider fallback when all AI Studio accounts hit 429
 
 TTS Commands ($0 Speech Generation — AI Studio 2,000+ voices / ChatGPT 9 voices / Gemini 0.3s direct):
   tts voices [--provider all|aistudio|chatgpt|gemini]
@@ -918,6 +926,50 @@ async function main() {
         if (opts.autoStart) await ensureShellRunning(true);
         out = !(await isShellAlive()) ? { running: false, port: PORT, idle_ram_mb: 0 } : { running: true, ...(await httpJson("GET", "/health", null, 5000)) };
         break;
+      case "openai": {
+        const sub = String(positional[0] || "status").toLowerCase();
+        if (sub === "start" || sub === "on" || sub === "enable") {
+          await ensureShellRunning(true);
+          await httpJson("POST", "/openai/config", { enabled: true }, 10000);
+          out = await httpJson("GET", "/openai/status", null, 10000);
+        } else if (sub === "stop" || sub === "off" || sub === "disable") {
+          if (!(await isShellAlive())) {
+            out = { ok: true, running: false, enabled: false };
+          } else {
+            await httpJson("POST", "/openai/config", { enabled: false }, 10000);
+            out = await httpJson("GET", "/openai/status", null, 10000);
+          }
+        } else if (sub === "status") {
+          if (opts.autoStart) await ensureShellRunning(true);
+          if (!(await isShellAlive())) {
+            out = { ok: true, running: false, base_url: `http://127.0.0.1:${PORT}/v1`, hint: "Run: ai-cli openai start" };
+          } else {
+            out = { running: true, ...(await httpJson("GET", "/openai/status", null, 10000)) };
+          }
+        } else if (sub === "key") {
+          await ensureShellRunning(true);
+          if (opts.rotate) {
+            out = await httpJson("POST", "/openai/rotate-key", {}, 10000);
+          } else {
+            const st = await httpJson("GET", "/openai/status", null, 10000);
+            out = { ok: true, base_url: st.base_url, api_key: st.api_key, key_path: st.key_path };
+          }
+        } else if (sub === "autostart") {
+          const val = String(positional[1] || "").toLowerCase();
+          if (!["on", "off", "true", "false", "1", "0"].includes(val)) {
+            throw new Error("Usage: ai-cli openai autostart <on|off>");
+          }
+          await ensureShellRunning(true);
+          out = await httpJson("POST", "/openai/config", { autostart: val === "on" || val === "true" || val === "1" }, 10000);
+        } else if (sub === "fallback") {
+          const val = String(positional[1] || "").trim();
+          await ensureShellRunning(true);
+          out = await httpJson("POST", "/openai/config", { fallback: val.toLowerCase() === "none" ? "" : val }, 10000);
+        } else {
+          throw new Error("Usage: ai-cli openai <status|start|stop|key [--rotate]|autostart on|off|fallback gemini,chatgpt|none>");
+        }
+        break;
+      }
       case "warm": {
         const target = (opts.provider || positional[0] || "all").toLowerCase();
         await ensureShellRunning(true);

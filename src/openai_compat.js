@@ -1,0 +1,1305 @@
+/**
+ * OpenAI-Compatible HTTP API layer (/v1/models, /v1/chat/completions) for AI Web Shell.
+ *
+ * Primary backend: AI Studio (Google AI Pro/Ultra subscription quota, exact token usage,
+ * native system instructions, 15 live chat models). Also supports gemini/* and chatgpt/*
+ * explicitly or via opt-in fallback (x-ai-fallback header or openai.json fallback).
+ *
+ * Key features for Coding Agents (Cline, Roo Code, OpenCode, Continue, Cursor, Aider):
+ *  - Persistent API key in <userData>/openai.key + enable/disable toggle in openai.json
+ *  - Spec-compliant JSON & SSE streaming (with 10s keep-alive comments + include_usage)
+ *  - Prompt-based Tool-Call Shim (tools / tool_choice -> tool_calls + role: "tool")
+ *  - Structured Output (response_format: json_object / json_schema) & stop sequences
+ *  - Hybrid Smart Prefix Reuse (reuses open AI Studio chat via -c when history extends cleanly)
+ *  - Multi-account Google pool with automatic 15-min cooldown & rotation on QUOTA_EXHAUSTED
+ */
+
+const fs = require("node:fs");
+const os = require("node:os");
+const path = require("node:path");
+const crypto = require("node:crypto");
+
+const { normalizeModel } = require("./providers/aistudio_chat_manager");
+
+const COOLDOWN_MS = 15 * 60 * 1000;
+const PREFIX_TTL_MS = 30 * 60 * 1000;
+const KEEPALIVE_MS = 10 * 1000;
+
+const AISTUDIO_ALIASES = new Set([
+  "neon",
+  "helium",
+  "hydrogen",
+  "carbon",
+  "flash",
+  "flash-lite",
+  "pro",
+]);
+
+const STATIC_GEMINI_MODELS = ["gemini/carbon", "gemini/neon", "gemini/hydrogen", "gemini/auto"];
+const STATIC_CHATGPT_MODELS = ["chatgpt/gpt-6.2", "chatgpt/gpt-6", "chatgpt/gpt-5.6-sol"];
+const STATIC_AISTUDIO_FALLBACK = [
+  "aistudio/helium",
+  "aistudio/neon",
+  "aistudio/hydrogen",
+  "aistudio/carbon",
+  "aistudio/gemini-helium",
+  "aistudio/gemini-4-neon",
+  "aistudio/gemini-4-hydrogen",
+  "aistudio/gemini-4-carbon",
+];
+
+// ------------------------------------------------------------------ Config & Key Store
+
+function createOpenAIConfigStore(userDataDir) {
+  fs.mkdirSync(userDataDir, { recursive: true });
+  const keyPath = path.join(userDataDir, "openai.key");
+  const configPath = path.join(userDataDir, "openai.json");
+
+  function ensureKey() {
+    if (process.env.AI_OPENAI_API_KEY && process.env.AI_OPENAI_API_KEY.trim()) {
+      return process.env.AI_OPENAI_API_KEY.trim();
+    }
+    try {
+      if (fs.existsSync(keyPath)) {
+        const k = fs.readFileSync(keyPath, "utf-8").trim();
+        if (k) return k;
+      }
+    } catch {}
+    const k = `sk-aiws-${crypto.randomBytes(24).toString("hex")}`;
+    fs.writeFileSync(keyPath, k, { encoding: "utf-8", mode: 0o600 });
+    return k;
+  }
+
+  function rotateKey() {
+    const k = `sk-aiws-${crypto.randomBytes(24).toString("hex")}`;
+    fs.writeFileSync(keyPath, k, { encoding: "utf-8", mode: 0o600 });
+    return k;
+  }
+
+  function getConfig() {
+    const def = { enabled: true, autostart: false, fallback: "" };
+    try {
+      if (fs.existsSync(configPath)) {
+        const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+        return { ...def, ...parsed, enabled: parsed.enabled !== false };
+      }
+    } catch {}
+    return def;
+  }
+
+  function setConfig(patch = {}) {
+    const cur = getConfig();
+    const next = { ...cur };
+    if (typeof patch.enabled === "boolean") next.enabled = patch.enabled;
+    if (typeof patch.autostart === "boolean") next.autostart = patch.autostart;
+    if (typeof patch.fallback === "string") next.fallback = patch.fallback.trim();
+    fs.writeFileSync(configPath, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 0o600 });
+    return next;
+  }
+
+  return { keyPath, configPath, ensureKey, rotateKey, getConfig, setConfig };
+}
+
+// ------------------------------------------------------------------ Helpers
+
+function sha256(s) {
+  return crypto.createHash("sha256").update(String(s || "")).digest("hex").slice(0, 24);
+}
+
+function sendOpenAIError(res, status, message, type = "api_error", code = null, param = null) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = JSON.stringify({
+    error: {
+      message: String(message || "Unknown error"),
+      type,
+      param,
+      code: code || type,
+    },
+  });
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Access-Control-Allow-Origin": "*",
+  });
+  res.end(body);
+}
+
+function sendOpenAIJson(res, status, payload, extraHeaders = {}) {
+  if (res.writableEnded || res.destroyed) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(status, {
+    "Content-Type": "application/json; charset=utf-8",
+    "Content-Length": Buffer.byteLength(body),
+    "Access-Control-Allow-Origin": "*",
+    ...extraHeaders,
+  });
+  res.end(body);
+}
+
+/**
+ * Parse OpenAI model string: `[<account>@][<provider>/]<model>[:<effort>]`
+ * Examples:
+ *   "aistudio/helium"             -> { account: "", provider: "aistudio", model: "helium", effort: "" }
+ *   "work@aistudio/hydrogen:high" -> { account: "work", provider: "aistudio", model: "hydrogen", effort: "high" }
+ *   "gemini-helium"               -> { account: "", provider: "aistudio", model: "gemini-helium", effort: "" }
+ *   "gemini/carbon:high"          -> { account: "", provider: "gemini", model: "carbon", effort: "high" }
+ *   "chatgpt/gpt-6.2:medium"      -> { account: "", provider: "chatgpt", model: "gpt-6.2", effort: "medium" }
+ */
+function parseModelSpec(rawModel, bodyEffort = "", headerAccount = "") {
+  let s = String(rawModel || "").trim();
+  if (!s) s = "aistudio/helium";
+
+  let account = String(headerAccount || "").trim();
+  const atIdx = s.indexOf("@");
+  if (atIdx > 0) {
+    account = s.slice(0, atIdx).trim();
+    s = s.slice(atIdx + 1).trim();
+  }
+
+  let effort = String(bodyEffort || "").trim().toLowerCase();
+  const colonIdx = s.lastIndexOf(":");
+  if (colonIdx > 0) {
+    const tail = s.slice(colonIdx + 1).trim().toLowerCase();
+    if (/^(minimal|low|medium|high|xhigh|max|instant)$/.test(tail)) {
+      effort = tail;
+      s = s.slice(0, colonIdx).trim();
+    }
+  }
+
+  let provider = "";
+  let model = s;
+  const slashIdx = s.indexOf("/");
+  if (slashIdx > 0) {
+    const p = s.slice(0, slashIdx).trim().toLowerCase();
+    if (["aistudio", "gemini", "chatgpt"].includes(p)) {
+      provider = p;
+      model = s.slice(slashIdx + 1).trim();
+    }
+  }
+
+  if (!provider) {
+    const low = model.toLowerCase();
+    if (/^gpt-/.test(low)) provider = "chatgpt";
+    else if (AISTUDIO_ALIASES.has(low) || /^gemini-|^gemma-/.test(low)) provider = "aistudio";
+    else provider = "aistudio";
+  }
+
+  return {
+    account,
+    provider,
+    model,
+    normalizedModel: provider === "aistudio" ? normalizeModel(model) : model,
+    effort,
+  };
+}
+
+// ------------------------------------------------------------------ Message & Multimodal Normalization
+
+function decodeDataUrlToTempFile(dataUrl) {
+  const m = /^data:([^;,]+);base64,(.+)$/i.exec(String(dataUrl || "").trim());
+  if (!m) return null;
+  const mime = m[1].toLowerCase();
+  const extMap = {
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "application/pdf": ".pdf",
+    "audio/mpeg": ".mp3",
+    "audio/wav": ".wav",
+    "text/plain": ".txt",
+  };
+  const ext = extMap[mime] || ".bin";
+  const dir = path.join(os.tmpdir(), "aiws-openai-uploads");
+  fs.mkdirSync(dir, { recursive: true });
+  const fp = path.join(dir, `upload_${Date.now()}_${crypto.randomBytes(6).toString("hex")}${ext}`);
+  const buf = Buffer.from(m[2], "base64");
+  fs.writeFileSync(fp, buf);
+  return { path: fp, hash: sha256(buf) };
+}
+
+function normalizeMessageContent(content, tempFiles) {
+  if (content === null || content === undefined) return { text: "", fileHashes: [] };
+  if (typeof content === "string") return { text: content, fileHashes: [] };
+  if (!Array.isArray(content)) return { text: String(content), fileHashes: [] };
+
+  const textParts = [];
+  const fileHashes = [];
+  for (const part of content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "text" || part.type === "input_text") {
+      if (part.text) textParts.push(String(part.text));
+    } else if (part.type === "image_url" && part.image_url) {
+      const url = typeof part.image_url === "string" ? part.image_url : part.image_url.url;
+      if (url && /^data:/i.test(url)) {
+        const saved = decodeDataUrlToTempFile(url);
+        if (saved) {
+          tempFiles.push(saved.path);
+          fileHashes.push(saved.hash);
+        }
+      } else if (url) {
+        textParts.push(`[Image URL: ${url}]`);
+      }
+    } else if (part.type === "file" && part.file?.file_data) {
+      const saved = decodeDataUrlToTempFile(part.file.file_data);
+      if (saved) {
+        tempFiles.push(saved.path);
+        fileHashes.push(saved.hash);
+      }
+    }
+  }
+  return { text: textParts.join("\n"), fileHashes };
+}
+
+function normalizeMessages(messages) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    throw Object.assign(new Error("`messages` must be a non-empty array"), { status: 400, type: "invalid_request_error" });
+  }
+  const systemParts = [];
+  const turns = [];
+  const tempFiles = [];
+
+  for (const msg of messages) {
+    if (!msg || typeof msg !== "object") continue;
+    const role = String(msg.role || "user").toLowerCase();
+    if (role === "system" || role === "developer") {
+      const { text } = normalizeMessageContent(msg.content, tempFiles);
+      if (text.trim()) systemParts.push(text.trim());
+      continue;
+    }
+    const { text, fileHashes } = normalizeMessageContent(msg.content, tempFiles);
+    const turnFiles = fileHashes.length ? tempFiles.slice(tempFiles.length - fileHashes.length) : [];
+    const turn = {
+      role,
+      text,
+      name: msg.name ? String(msg.name) : "",
+      tool_call_id: msg.tool_call_id ? String(msg.tool_call_id) : "",
+      tool_calls: Array.isArray(msg.tool_calls) ? msg.tool_calls : null,
+      files: turnFiles,
+      fileHashes,
+    };
+    turn.hash = sha256(
+      JSON.stringify({
+        r: turn.role,
+        t: turn.text,
+        n: turn.name,
+        id: turn.tool_call_id,
+        tc: turn.tool_calls,
+        f: turn.fileHashes,
+      })
+    );
+    turns.push(turn);
+  }
+
+  return {
+    systemText: systemParts.join("\n\n"),
+    turns,
+    tempFiles,
+  };
+}
+
+// ------------------------------------------------------------------ Tool-Call Shim & Response Format
+
+function buildToolSystemPrompt(tools, toolChoice, parallelToolCalls) {
+  if (!Array.isArray(tools) || tools.length === 0) return "";
+  if (toolChoice === "none") {
+    return "Do NOT call any tools or emit <tool_call> tags. Answer directly in plain text.";
+  }
+
+  const defs = tools
+    .filter((t) => t && t.type === "function" && t.function && t.function.name)
+    .map((t) => ({
+      name: t.function.name,
+      description: t.function.description || "",
+      parameters: t.function.parameters || { type: "object", properties: {} },
+    }));
+  if (!defs.length) return "";
+
+  let choiceRule =
+    "You may either answer the user directly OR call one or more of the tools below when needed.";
+  if (toolChoice === "required") {
+    choiceRule = "You MUST call at least one of the tools below in your response. Do not answer without calling a tool.";
+  } else if (toolChoice && typeof toolChoice === "object" && toolChoice.function?.name) {
+    choiceRule = `You MUST call the tool named "${toolChoice.function.name}" in your response.`;
+  }
+
+  const parallelRule =
+    parallelToolCalls === false
+      ? "Call at most ONE tool per turn."
+      : "If multiple independent tool calls are needed, you may emit multiple <tool_call> blocks in one response.";
+
+  return [
+    "# Tool Calling Protocol",
+    choiceRule,
+    parallelRule,
+    'To call a tool, output ONLY valid JSON inside <tool_call>...</tool_call> tags with exact keys "name" and "arguments" (an object):',
+    '<tool_call>{"name":"tool_name","arguments":{"param":"value"}}</tool_call>',
+    "Do NOT wrap <tool_call> in markdown code fences. When a tool result is provided later inside <tool_result>...</tool_result>, use it to continue.",
+    "",
+    "Available tools (JSON):",
+    JSON.stringify(defs),
+  ].join("\n");
+}
+
+function buildResponseFormatPrompt(responseFormat) {
+  if (!responseFormat || typeof responseFormat !== "object") return "";
+  if (responseFormat.type === "json_object") {
+    return "Output ONLY a single valid JSON object. Do not include markdown fences or any text outside the JSON.";
+  }
+  if (responseFormat.type === "json_schema" && responseFormat.json_schema) {
+    const name = responseFormat.json_schema.name || "response";
+    const schema = JSON.stringify(responseFormat.json_schema.schema || {});
+    return `Output ONLY valid JSON conforming strictly to schema "${name}":\n${schema}\nDo not include markdown fences or any text outside the JSON.`;
+  }
+  return "";
+}
+
+function formatSingleTurn(turn) {
+  if (turn.role === "tool") {
+    const attrs = [
+      turn.tool_call_id ? `id="${turn.tool_call_id}"` : "",
+      turn.name ? `name="${turn.name}"` : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
+    return `<tool_result${attrs ? " " + attrs : ""}>\n${turn.text}\n</tool_result>`;
+  }
+  if (turn.role === "assistant" && turn.tool_calls && turn.tool_calls.length) {
+    const calls = turn.tool_calls
+      .map((tc) => {
+        const fn = tc.function || {};
+        let args = fn.arguments;
+        if (typeof args === "string") {
+          try {
+            args = JSON.parse(args);
+          } catch {}
+        }
+        return `<tool_call>${JSON.stringify({ name: fn.name || "", arguments: args ?? {} })}</tool_call>`;
+      })
+      .join("\n");
+    return [turn.text, calls].filter(Boolean).join("\n");
+  }
+  return turn.text;
+}
+
+function formatTurnsForPrompt(turns, isDelta = false) {
+  if (turns.length === 1 && turns[0].role === "user" && !isDelta) {
+    return turns[0].text;
+  }
+  if (isDelta) {
+    if (turns.length === 1 && turns[0].role === "user") return turns[0].text;
+    return turns.map((t) => formatSingleTurn(t)).join("\n\n");
+  }
+  // Full multi-turn history formatted cleanly
+  return turns
+    .map((t) => {
+      const label = t.role === "assistant" ? "Assistant" : t.role === "tool" ? "Tool" : "User";
+      return `[${label}]\n${formatSingleTurn(t)}`;
+    })
+    .join("\n\n");
+}
+
+/**
+ * Parse `<tool_call>{...}</tool_call>` blocks from model output.
+ * Resilient to markdown fences around tags, nested JSON braces, and unclosed trailing tags.
+ */
+function parseToolCalls(rawText, tools = []) {
+  const text = String(rawText || "");
+  if (!tools || !tools.length || !text.includes("<tool_call>")) {
+    return { content: text, tool_calls: [] };
+  }
+
+  const allowedNames = new Set(
+    tools.filter((t) => t?.type === "function" && t.function?.name).map((t) => t.function.name)
+  );
+  const calls = [];
+  const ranges = [];
+
+  const openTag = "<tool_call>";
+  const closeTag = "</tool_call>";
+  let pos = 0;
+
+  while (pos < text.length) {
+    const start = text.indexOf(openTag, pos);
+    if (start < 0) break;
+    const bodyStart = start + openTag.length;
+    let end = text.indexOf(closeTag, bodyStart);
+    let inner;
+    let blockEnd;
+    if (end >= 0) {
+      inner = text.slice(bodyStart, end).trim();
+      blockEnd = end + closeTag.length;
+    } else {
+      // Fallback: unclosed <tool_call> — try to extract balanced JSON object from bodyStart
+      inner = text.slice(bodyStart).trim();
+      blockEnd = text.length;
+    }
+
+    // Strip optional ```json ... ``` inside the tag
+    inner = inner.replace(/^```(?:json)?\s*/i, "").replace(/\s*```$/, "").trim();
+
+    let parsed = null;
+    try {
+      parsed = JSON.parse(inner);
+    } catch {
+      // Try extracting first balanced {...} JSON object
+      const firstBrace = inner.indexOf("{");
+      if (firstBrace >= 0) {
+        let depth = 0;
+        let inStr = false;
+        let esc = false;
+        for (let i = firstBrace; i < inner.length; i++) {
+          const ch = inner[i];
+          if (inStr) {
+            if (esc) esc = false;
+            else if (ch === "\\") esc = true;
+            else if (ch === '"') inStr = false;
+          } else {
+            if (ch === '"') inStr = true;
+            else if (ch === "{") depth++;
+            else if (ch === "}") {
+              depth--;
+              if (depth === 0) {
+                try {
+                  parsed = JSON.parse(inner.slice(firstBrace, i + 1));
+                } catch {}
+                break;
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (parsed && typeof parsed === "object" && typeof parsed.name === "string" && parsed.name.trim()) {
+      const fnName = parsed.name.trim();
+      if (!allowedNames.size || allowedNames.has(fnName)) {
+        const rawArgs = parsed.arguments ?? parsed.parameters ?? {};
+        const argsStr = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
+        calls.push({
+          id: `call_${crypto.randomBytes(12).toString("hex")}`,
+          type: "function",
+          function: {
+            name: fnName,
+            arguments: argsStr,
+          },
+        });
+        ranges.push([start, blockEnd]);
+      }
+    }
+    pos = blockEnd;
+  }
+
+  if (!calls.length) return { content: text, tool_calls: [] };
+
+  // Reconstruct remaining prose outside the matched <tool_call> blocks
+  let rem = "";
+  let cur = 0;
+  for (const [s, e] of ranges) {
+    rem += text.slice(cur, s);
+    cur = e;
+  }
+  rem += text.slice(cur);
+  // Strip empty markdown fences left around stripped tool_call tags
+  rem = rem.replace(/```(?:xml|json)?\s*```/g, "").trim();
+
+  return {
+    content: rem || null,
+    tool_calls: calls,
+  };
+}
+
+function cleanJsonOutput(text, responseFormat) {
+  if (!text || !responseFormat || !["json_object", "json_schema"].includes(responseFormat.type)) {
+    return text;
+  }
+  const trimmed = text.trim();
+  const fenced = /^```(?:json)?\s*([\s\S]*?)\s*```$/i.exec(trimmed);
+  if (fenced) return fenced[1].trim();
+  return trimmed;
+}
+
+function applyStopSequences(text, stop) {
+  if (!text || !stop) return text;
+  const stops = Array.isArray(stop) ? stop.filter(Boolean).map(String) : [String(stop)];
+  let earliest = -1;
+  for (const s of stops) {
+    if (!s) continue;
+    const idx = text.indexOf(s);
+    if (idx >= 0 && (earliest < 0 || idx < earliest)) earliest = idx;
+  }
+  return earliest >= 0 ? text.slice(0, earliest) : text;
+}
+
+function mapUsage(rawUsage) {
+  const u = rawUsage && typeof rawUsage === "object" ? rawUsage : {};
+  const prompt = Number(u.prompt_tokens || 0);
+  const completion = Number(u.output_tokens || u.completion_tokens || 0);
+  const thoughts = Number(u.thought_tokens || 0);
+  const total = Number(u.total_tokens || prompt + completion + thoughts);
+  const out = {
+    prompt_tokens: prompt,
+    completion_tokens: completion,
+    total_tokens: total,
+  };
+  if (thoughts > 0) {
+    out.completion_tokens_details = { reasoning_tokens: thoughts };
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ SSE Writer
+
+function writeSseChunk(res, obj) {
+  if (res.writableEnded || res.destroyed) return;
+  res.write(`data: ${JSON.stringify(obj)}\n\n`);
+}
+
+function streamOpenAIResult(res, { id, created, model, content, tool_calls, finish_reason, usage, includeUsage }) {
+  if (res.writableEnded || res.destroyed) return;
+
+  // 1. Opening role delta
+  writeSseChunk(res, {
+    id,
+    object: "chat.completion.chunk",
+    created,
+    model,
+    choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+  });
+
+  // 2. Content deltas (chunked cleanly for streaming UIs)
+  if (content) {
+    const step = 64;
+    for (let i = 0; i < content.length; i += step) {
+      writeSseChunk(res, {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [{ index: 0, delta: { content: content.slice(i, i + step) }, finish_reason: null }],
+      });
+    }
+  }
+
+  // 3. Tool calls deltas (OpenAI streaming spec: id+name first, then arguments)
+  if (tool_calls && tool_calls.length) {
+    tool_calls.forEach((tc, idx) => {
+      writeSseChunk(res, {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: idx,
+                  id: tc.id,
+                  type: "function",
+                  function: { name: tc.function.name, arguments: "" },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+      writeSseChunk(res, {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: idx,
+                  function: { arguments: tc.function.arguments },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      });
+    });
+  }
+
+  // 4. Final finish_reason chunk
+  writeSseChunk(res, {
+    id,
+    object: "chat.completion.chunk",
+    created,
+    model,
+    choices: [{ index: 0, delta: {}, finish_reason }],
+  });
+
+  // 5. Optional usage-only chunk (stream_options.include_usage)
+  if (includeUsage && usage) {
+    writeSseChunk(res, {
+      id,
+      object: "chat.completion.chunk",
+      created,
+      model,
+      choices: [],
+      usage,
+    });
+  }
+
+  res.write("data: [DONE]\n\n");
+  res.end();
+}
+
+// ------------------------------------------------------------------ Main Router Factory
+
+function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, onConfigChanged = () => {} }) {
+  const store = createOpenAIConfigStore(userDataDir);
+  // Ensure key file exists on boot so user can immediately copy it from Tray or CLI
+  store.ensureKey();
+
+  const cooldownUntil = new Map(); // accountName -> epochMs
+  const inFlight = new Map(); // accountName -> count
+  const prefixCache = new Map(); // accountName -> { chatUrl, modelId, effort, systemHash, turnHashes: string[], updatedAt }
+
+  function isCoolingDown(accountName) {
+    const until = cooldownUntil.get(accountName) || 0;
+    if (until > Date.now()) return true;
+    if (until) cooldownUntil.delete(accountName);
+    return false;
+  }
+
+  function markCooldown(accountName, ms = COOLDOWN_MS) {
+    cooldownUntil.set(accountName, Date.now() + ms);
+  }
+
+  function getGoogleAccounts() {
+    const list = registry.list()?.google?.accounts || [];
+    return list.map((a) => a.name);
+  }
+
+  function findPrefixMatch(accountName, modelId, effort, systemHash, turns) {
+    const entry = prefixCache.get(accountName);
+    if (!entry || !entry.chatUrl) return null;
+    if (Date.now() - entry.updatedAt > PREFIX_TTL_MS) {
+      prefixCache.delete(accountName);
+      return null;
+    }
+    if (entry.modelId !== modelId || entry.effort !== effort || entry.systemHash !== systemHash) {
+      return null;
+    }
+    const k = entry.turnHashes.length;
+    if (k === 0 || turns.length <= k) return null;
+    for (let i = 0; i < k; i++) {
+      if (turns[i].hash !== entry.turnHashes[i]) return null;
+    }
+    return { chatUrl: entry.chatUrl, deltaTurns: turns.slice(k) };
+  }
+
+  function savePrefixEntry(accountName, { chatUrl, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }) {
+    if (!chatUrl) return;
+    const assistantTurnHash = sha256(
+      JSON.stringify({
+        r: "assistant",
+        t: assistantText || "",
+        n: "",
+        id: "",
+        tc: assistantToolCalls && assistantToolCalls.length ? assistantToolCalls : null,
+        f: [],
+      })
+    );
+    prefixCache.set(accountName, {
+      chatUrl,
+      modelId,
+      effort,
+      systemHash,
+      turnHashes: [...turns.map((t) => t.hash), assistantTurnHash],
+      updatedAt: Date.now(),
+    });
+  }
+
+  function pickAccountOrder(requestedAccount, modelId, effort, systemHash, turns) {
+    if (requestedAccount) return [requestedAccount];
+    const all = getGoogleAccounts();
+    if (!all.length) return ["main"];
+
+    const active = all.filter((a) => !isCoolingDown(a));
+    if (!active.length) return [];
+
+    // 1. Prefer idle account with an exact prefix-reuse hit
+    const reuseWinner = active.find(
+      (a) => (inFlight.get(a) || 0) === 0 && findPrefixMatch(a, modelId, effort, systemHash, turns)
+    );
+    const rest = active
+      .filter((a) => a !== reuseWinner)
+      .sort((a, b) => (inFlight.get(a) || 0) - (inFlight.get(b) || 0));
+
+    return reuseWinner ? [reuseWinner, ...rest] : rest;
+  }
+
+  async function buildModelList() {
+    const created = Math.floor(Date.now() / 1000);
+    const items = [];
+    const seen = new Set();
+    const push = (id, owned_by) => {
+      if (!id || seen.has(id)) return;
+      seen.add(id);
+      items.push({ id, object: "model", created, owned_by });
+    };
+
+    // Short aliases first (convenient for IDE pickers)
+    for (const alias of ["aistudio/helium", "aistudio/neon", "aistudio/hydrogen", "aistudio/carbon"]) {
+      push(alias, "aistudio");
+    }
+
+    // Live AI Studio models (cached 30 min; falls back to static list if not yet fetched)
+    let liveModels = null;
+    try {
+      const mgr = pool.get("aistudio");
+      if (mgr.chat && mgr.chat._models && mgr.chat._models.length) {
+        liveModels = mgr.chat._models.filter((m) => !/tts|imagen|veo|lyria|embedding|live/i.test(m.id));
+      } else {
+        const res = await mgr.listModels({ refresh: false, all: false }).catch(() => null);
+        if (res && Array.isArray(res.models) && res.models.length) liveModels = res.models;
+      }
+    } catch {}
+
+    if (liveModels && liveModels.length) {
+      for (const m of liveModels) push(`aistudio/${m.id}`, "aistudio");
+    } else {
+      for (const id of STATIC_AISTUDIO_FALLBACK) push(id, "aistudio");
+    }
+
+    for (const id of STATIC_GEMINI_MODELS) push(id, "gemini");
+    for (const id of STATIC_CHATGPT_MODELS) push(id, "chatgpt");
+    return items;
+  }
+
+  async function executeOnProvider({ provider, account, model, effort, systemPrompt, turns, fullPrompt, deltaPrompt, reuseChatUrl, allFiles, deltaFiles, timeoutSec }) {
+    if (provider === "aistudio") {
+      const mgr = pool.get("aistudio", account);
+      if (reuseChatUrl) {
+        try {
+          const r = await mgr.runTask({
+            prompt: deltaPrompt,
+            model,
+            effort,
+            chat_url: reuseChatUrl,
+            continue_chat: true,
+            files: deltaFiles,
+            timeout_sec: timeoutSec,
+            retries: 1,
+          });
+          if (r && r.ok !== false && r.text) return { ...r, reused: true, account: mgr.accountName };
+        } catch (err) {
+          // If continue failed (expired chat, etc.), drop prefix cache and fall through to fresh chat
+          prefixCache.delete(mgr.accountName);
+          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED/.test(String(err.code || err.message || ""))) throw err;
+        }
+      }
+      const r = await mgr.runTask({
+        prompt: fullPrompt,
+        model,
+        effort,
+        system: systemPrompt,
+        files: allFiles,
+        timeout_sec: timeoutSec,
+        retries: 2,
+      });
+      return { ...r, reused: false, account: mgr.accountName };
+    }
+
+    // Fallback or explicit gemini / chatgpt provider
+    const mgr = pool.get(provider, account);
+    const combinedPrompt = systemPrompt ? `[System Instructions]\n${systemPrompt}\n\n${fullPrompt}` : fullPrompt;
+    const r = await mgr.runTask({
+      prompt: combinedPrompt,
+      mode: "chat",
+      model: model || (provider === "gemini" ? "auto" : "gpt-5.6-sol"),
+      effort: effort || "",
+      files: allFiles,
+      timeout_sec: timeoutSec,
+    });
+    const text = r?.text || r?.last_assistant_text || "";
+    return {
+      ok: r?.ok !== false && Boolean(text),
+      text,
+      usage: r?.usage || null,
+      chat_url: r?.chat_url || null,
+      reused: false,
+      account: mgr.accountName,
+      error: r?.error || null,
+    };
+  }
+
+  async function handleChatCompletions(req, res) {
+    let body;
+    try {
+      body = await readJsonBody(req);
+    } catch (err) {
+      return sendOpenAIError(res, 400, err.message || "Invalid JSON body", "invalid_request_error");
+    }
+    if (!body || typeof body !== "object") {
+      return sendOpenAIError(res, 400, "Request body must be a JSON object", "invalid_request_error");
+    }
+
+    const headerAccount = req.headers["x-ai-account"] ? String(req.headers["x-ai-account"]).trim() : "";
+    const spec = parseModelSpec(body.model, body.reasoning_effort || "", headerAccount);
+    const isStream = Boolean(body.stream);
+    const includeUsage = Boolean(body.stream_options && body.stream_options.include_usage);
+    const tools = Array.isArray(body.tools) ? body.tools : [];
+    const toolChoice = body.tool_choice ?? "auto";
+    const parallelToolCalls = body.parallel_tool_calls !== false;
+    const responseFormat = body.response_format || null;
+    const stop = body.stop || null;
+    const timeoutSec = Math.max(30, Math.min(900, Number(req.headers["x-ai-timeout"] || 300)));
+
+    let normalized;
+    try {
+      normalized = normalizeMessages(body.messages);
+    } catch (err) {
+      return sendOpenAIError(res, err.status || 400, err.message, err.type || "invalid_request_error");
+    }
+
+    const { systemText, turns, tempFiles } = normalized;
+    if (!turns.length) {
+      return sendOpenAIError(res, 400, "No user/assistant messages found", "invalid_request_error");
+    }
+
+    const toolPrompt = buildToolSystemPrompt(tools, toolChoice, parallelToolCalls);
+    const fmtPrompt = buildResponseFormatPrompt(responseFormat);
+    const systemPrompt = [systemText, toolPrompt, fmtPrompt].filter(Boolean).join("\n\n");
+    const systemHash = sha256(systemPrompt);
+    const fullPrompt = formatTurnsForPrompt(turns, false);
+    const allFiles = turns.flatMap((t) => t.files || []);
+
+    const cfg = store.getConfig();
+    const fallbackRaw = String(req.headers["x-ai-fallback"] || cfg.fallback || "");
+    const fallbackChain = fallbackRaw
+      .split(",")
+      .map((x) => x.trim().toLowerCase())
+      .filter((x) => ["gemini", "chatgpt", "aistudio"].includes(x) && x !== spec.provider);
+
+    let clientAborted = false;
+    let keepaliveTimer = null;
+    req.on("close", () => {
+      if (!res.writableEnded) clientAborted = true;
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+    });
+
+    // For streaming requests, start SSE response immediately with keep-alives so IDEs don't time out during thinking
+    let sseStarted = false;
+    const startSse = (headers = {}) => {
+      if (sseStarted || clientAborted || res.writableEnded) return;
+      sseStarted = true;
+      res.writeHead(200, {
+        "Content-Type": "text/event-stream; charset=utf-8",
+        "Cache-Control": "no-cache, no-transform",
+        Connection: "keep-alive",
+        "X-Accel-Buffering": "no",
+        "Access-Control-Allow-Origin": "*",
+        ...headers,
+      });
+      keepaliveTimer = setInterval(() => {
+        if (clientAborted || res.writableEnded || res.destroyed) {
+          clearInterval(keepaliveTimer);
+          keepaliveTimer = null;
+          return;
+        }
+        res.write(": keepalive\n\n");
+      }, KEEPALIVE_MS);
+    };
+
+    try {
+      let result = null;
+      let usedProvider = spec.provider;
+      let usedAccount = spec.account || "main";
+      let lastErr = null;
+
+      if (spec.provider === "aistudio") {
+        const candidates = pickAccountOrder(spec.account, spec.normalizedModel, spec.effort, systemHash, turns);
+        if (!candidates.length) {
+          lastErr = Object.assign(new Error("All Google AI Studio accounts are in quota cooldown (15 min)"), {
+            status: 429,
+            code: "QUOTA_EXHAUSTED",
+          });
+        } else {
+          // Decide first candidate's reuse metadata so SSE headers can reflect it accurately
+          const firstMatch = findPrefixMatch(candidates[0], spec.normalizedModel, spec.effort, systemHash, turns);
+          if (isStream) {
+            startSse({
+              "x-aiws-provider": "aistudio",
+              "x-aiws-account": candidates[0],
+              "x-aiws-reused": firstMatch ? "true" : "false",
+            });
+          }
+
+          for (const acc of candidates) {
+            if (clientAborted) return;
+            const match = findPrefixMatch(acc, spec.normalizedModel, spec.effort, systemHash, turns);
+            const deltaPrompt = match ? formatTurnsForPrompt(match.deltaTurns, true) : "";
+            const deltaFiles = match ? match.deltaTurns.flatMap((t) => t.files || []) : [];
+
+            inFlight.set(acc, (inFlight.get(acc) || 0) + 1);
+            try {
+              const r = await executeOnProvider({
+                provider: "aistudio",
+                account: acc,
+                model: spec.model,
+                effort: spec.effort,
+                systemPrompt,
+                turns,
+                fullPrompt,
+                deltaPrompt,
+                reuseChatUrl: match ? match.chatUrl : "",
+                allFiles,
+                deltaFiles,
+                timeoutSec,
+              });
+              if (r && r.ok !== false && r.text) {
+                result = r;
+                usedProvider = "aistudio";
+                usedAccount = r.account || acc;
+                break;
+              }
+              const errMsg = (r && r.error) || "AI Studio returned empty response";
+              throw Object.assign(new Error(errMsg), {
+                code: r?.timed_out ? "TIMEOUT" : /quota|429/i.test(errMsg) ? "QUOTA_EXHAUSTED" : "UPSTREAM_ERROR",
+              });
+            } catch (err) {
+              lastErr = err;
+              const code = String(err?.code || "");
+              if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED/i.test(err?.message || "")) {
+                markCooldown(acc);
+                continue; // Try next Google account
+              }
+              break; // Non-quota error: stop rotating accounts
+            } finally {
+              inFlight.set(acc, Math.max(0, (inFlight.get(acc) || 1) - 1));
+            }
+          }
+        }
+      } else {
+        if (isStream) {
+          startSse({ "x-aiws-provider": spec.provider, "x-aiws-account": spec.account || "main", "x-aiws-reused": "false" });
+        }
+        try {
+          const r = await executeOnProvider({
+            provider: spec.provider,
+            account: spec.account,
+            model: spec.model,
+            effort: spec.effort,
+            systemPrompt,
+            turns,
+            fullPrompt,
+            deltaPrompt: "",
+            reuseChatUrl: "",
+            allFiles,
+            deltaFiles: [],
+            timeoutSec,
+          });
+          if (r && r.ok !== false && r.text) {
+            result = r;
+            usedProvider = spec.provider;
+            usedAccount = r.account || spec.account || "main";
+          } else {
+            lastErr = new Error((r && r.error) || `${spec.provider} returned empty response`);
+          }
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+
+      // Optional cross-provider fallback (only if opted in via x-ai-fallback or openai.json)
+      if (!result && !clientAborted && fallbackChain.length) {
+        for (const fbProvider of fallbackChain) {
+          if (clientAborted) return;
+          try {
+            const r = await executeOnProvider({
+              provider: fbProvider,
+              account: "",
+              model: "",
+              effort: spec.effort,
+              systemPrompt,
+              turns,
+              fullPrompt,
+              deltaPrompt: "",
+              reuseChatUrl: "",
+              allFiles,
+              deltaFiles: [],
+              timeoutSec,
+            });
+            if (r && r.ok !== false && r.text) {
+              result = r;
+              usedProvider = fbProvider;
+              usedAccount = r.account || "main";
+              break;
+            }
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+      }
+
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      if (clientAborted) return;
+
+      if (!result) {
+        const msg = lastErr?.message || "Upstream provider failed";
+        const code = String(lastErr?.code || "");
+        let status = lastErr?.status || 502;
+        let type = "upstream_error";
+        let errCode = "upstream_error";
+        if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|rate limit/i.test(msg)) {
+          status = 429;
+          type = "rate_limit_exceeded";
+          errCode = "rate_limit_exceeded";
+        } else if (code === "AUTH_REQUIRED" || /AUTH_REQUIRED|sign-in/i.test(msg)) {
+          status = 401;
+          type = "authentication_error";
+          errCode = "authentication_error";
+        } else if (code === "TIMEOUT" || /timeout|timed out/i.test(msg)) {
+          status = 504;
+          type = "timeout";
+          errCode = "timeout";
+        }
+        if (sseStarted) {
+          writeSseChunk(res, { error: { message: msg, type, param: null, code: errCode } });
+          res.write("data: [DONE]\n\n");
+          return res.end();
+        }
+        return sendOpenAIError(res, status, msg, type, errCode);
+      }
+
+      // Post-process output: stop sequences, tool-call parsing, JSON fence cleanup
+      let rawText = applyStopSequences(String(result.text || ""), stop);
+      let finalContent = rawText;
+      let parsedToolCalls = [];
+      if (tools.length && toolChoice !== "none") {
+        const tc = parseToolCalls(rawText, tools);
+        finalContent = tc.content;
+        parsedToolCalls = tc.tool_calls;
+      }
+      if (!parsedToolCalls.length && finalContent) {
+        finalContent = cleanJsonOutput(finalContent, responseFormat);
+      }
+
+      // Save prefix cache for AI Studio so the next turn reuses this chat (~2.6s!)
+      if (usedProvider === "aistudio" && result.chat_url) {
+        savePrefixEntry(usedAccount, {
+          chatUrl: result.chat_url,
+          modelId: spec.normalizedModel,
+          effort: spec.effort,
+          systemHash,
+          turns,
+          assistantText: finalContent,
+          assistantToolCalls: parsedToolCalls,
+        });
+      }
+
+      const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
+      const created = Math.floor(Date.now() / 1000);
+      const finish_reason = parsedToolCalls.length ? "tool_calls" : "stop";
+      const usage = mapUsage(result.usage);
+      const modelOut = body.model || `${usedProvider}/${spec.normalizedModel || spec.model}`;
+
+      if (isStream) {
+        if (!sseStarted) {
+          startSse({
+            "x-aiws-provider": usedProvider,
+            "x-aiws-account": usedAccount,
+            "x-aiws-reused": result.reused ? "true" : "false",
+          });
+          if (keepaliveTimer) {
+            clearInterval(keepaliveTimer);
+            keepaliveTimer = null;
+          }
+        }
+        return streamOpenAIResult(res, {
+          id,
+          created,
+          model: modelOut,
+          content: finalContent,
+          tool_calls: parsedToolCalls,
+          finish_reason,
+          usage,
+          includeUsage,
+        });
+      }
+
+      const message = {
+        role: "assistant",
+        content: finalContent,
+      };
+      if (parsedToolCalls.length) message.tool_calls = parsedToolCalls;
+
+      return sendOpenAIJson(
+        res,
+        200,
+        {
+          id,
+          object: "chat.completion",
+          created,
+          model: modelOut,
+          choices: [{ index: 0, message, finish_reason }],
+          usage,
+        },
+        {
+          "x-aiws-provider": usedProvider,
+          "x-aiws-account": usedAccount,
+          "x-aiws-reused": result.reused ? "true" : "false",
+        }
+      );
+    } finally {
+      if (keepaliveTimer) {
+        clearInterval(keepaliveTimer);
+        keepaliveTimer = null;
+      }
+      // Clean up decoded base64 temp files
+      for (const fp of tempFiles) {
+        try {
+          fs.unlinkSync(fp);
+        } catch {}
+      }
+    }
+  }
+
+  /**
+   * Main HTTP handler for `/v1/*` and `/openai/*` routes.
+   * Returns `true` if the route was handled, `false` otherwise.
+   */
+  async function handleRequest(req, res, urlPath, { loopbackToken }) {
+    // CORS preflight for browser/Electron IDE clients
+    if (req.method === "OPTIONS" && urlPath.startsWith("/v1/")) {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "Authorization, Content-Type, X-AI-Account, X-AI-Fallback, X-AI-Timeout",
+        "Access-Control-Max-Age": "86400",
+      });
+      res.end();
+      return true;
+    }
+
+    // Admin routes for `ai-cli openai ...` (require loopbackToken)
+    if (urlPath.startsWith("/openai/")) {
+      const auth = req.headers.authorization || "";
+      if (auth !== `Bearer ${loopbackToken}`) {
+        sendOpenAIError(res, 401, "Unauthorized", "authentication_error");
+        return true;
+      }
+      if (req.method === "GET" && urlPath === "/openai/status") {
+        const cfg = store.getConfig();
+        const cooldowns = {};
+        for (const [acc, until] of cooldownUntil.entries()) {
+          if (until > Date.now()) cooldowns[acc] = Math.ceil((until - Date.now()) / 1000);
+        }
+        sendOpenAIJson(res, 200, {
+          ok: true,
+          enabled: cfg.enabled,
+          autostart: cfg.autostart,
+          fallback: cfg.fallback,
+          base_url: `http://127.0.0.1:${port}/v1`,
+          key_path: store.keyPath,
+          api_key: store.ensureKey(),
+          cooldowns_sec: cooldowns,
+          prefix_cache_accounts: [...prefixCache.keys()],
+        });
+        return true;
+      }
+      if (req.method === "POST" && urlPath === "/openai/config") {
+        const body = await readJsonBody(req);
+        const next = store.setConfig(body || {});
+        onConfigChanged(next);
+        sendOpenAIJson(res, 200, { ok: true, ...next, base_url: `http://127.0.0.1:${port}/v1` });
+        return true;
+      }
+      if (req.method === "POST" && urlPath === "/openai/rotate-key") {
+        const api_key = store.rotateKey();
+        sendOpenAIJson(res, 200, { ok: true, api_key, key_path: store.keyPath });
+        return true;
+      }
+      return false;
+    }
+
+    if (!urlPath.startsWith("/v1/")) return false;
+
+    // Auth check: accept persistent openai.key OR loopback.token
+    const auth = String(req.headers.authorization || "");
+    const expectedKey = store.ensureKey();
+    if (auth !== `Bearer ${expectedKey}` && auth !== `Bearer ${loopbackToken}`) {
+      sendOpenAIError(res, 401, "Invalid API key provided.", "authentication_error", "invalid_api_key");
+      return true;
+    }
+
+    // Enabled toggle check
+    const cfg = store.getConfig();
+    if (!cfg.enabled) {
+      sendOpenAIError(
+        res,
+        503,
+        "OpenAI-compatible API is currently disabled. Enable it via System Tray or: ai-cli openai start",
+        "service_unavailable",
+        "openai_api_disabled"
+      );
+      return true;
+    }
+
+    if (req.method === "GET" && urlPath === "/v1/models") {
+      const data = await buildModelList();
+      sendOpenAIJson(res, 200, { object: "list", data });
+      return true;
+    }
+
+    const modelMatch = req.method === "GET" && /^\/v1\/models\/(.+)$/.exec(urlPath);
+    if (modelMatch) {
+      const targetId = decodeURIComponent(modelMatch[1]);
+      const data = await buildModelList();
+      const found = data.find((m) => m.id === targetId || m.id === `aistudio/${targetId}`);
+      if (!found) {
+        sendOpenAIError(res, 404, `The model '${targetId}' does not exist`, "invalid_request_error", "model_not_found");
+        return true;
+      }
+      sendOpenAIJson(res, 200, found);
+      return true;
+    }
+
+    if (req.method === "POST" && urlPath === "/v1/chat/completions") {
+      await handleChatCompletions(req, res);
+      return true;
+    }
+
+    sendOpenAIError(res, 404, `Unknown OpenAI endpoint: ${req.method} ${urlPath}`, "invalid_request_error");
+    return true;
+  }
+
+  return {
+    store,
+    handleRequest,
+    markCooldown,
+    clearPrefixCache: () => prefixCache.clear(),
+  };
+}
+
+module.exports = {
+  createOpenAIRouter,
+  createOpenAIConfigStore,
+  parseModelSpec,
+  normalizeMessages,
+  buildToolSystemPrompt,
+  buildResponseFormatPrompt,
+  parseToolCalls,
+  cleanJsonOutput,
+  applyStopSequences,
+  mapUsage,
+};

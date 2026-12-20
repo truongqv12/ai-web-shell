@@ -47,12 +47,22 @@ function sendJson(res, status, payload) {
   res.end(body);
 }
 
-function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, getUnifiedMemory, onQuit, onAccountsChanged = () => {} }) {
+function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, getUnifiedMemory, onQuit, onAccountsChanged = () => {}, onOpenAIConfigChanged = () => {} }) {
+  const { createOpenAIRouter } = require("./openai_compat");
   const captures = new Map(); // "provider@account" -> CaptureSession
   const tokenPath = path.join(userDataDir, "loopback.token");
   const token = crypto.randomBytes(24).toString("hex");
   fs.mkdirSync(userDataDir, { recursive: true });
   fs.writeFileSync(tokenPath, token, { encoding: "utf-8", mode: 0o600 });
+
+  const openai = createOpenAIRouter({
+    userDataDir,
+    pool,
+    registry,
+    readJsonBody,
+    port,
+    onConfigChanged: onOpenAIConfigChanged,
+  });
 
   // Account for a request: JSON body.account > ?account= > X-AI-Account header > provider default
   function requestAccount(req, body) {
@@ -67,13 +77,24 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
   }
 
   const server = http.createServer(async (req, res) => {
+    const urlPath = (req.url || "/").split("?")[0];
+
+    // OpenAI-compatible routes (/v1/* and /openai/*) handle their own CORS + persistent openai.key auth
+    if (urlPath.startsWith("/v1/") || urlPath.startsWith("/openai/")) {
+      try {
+        const handled = await openai.handleRequest(req, res, urlPath, { loopbackToken: token });
+        if (handled) return;
+      } catch (err) {
+        return sendJson(res, 500, { error: { message: err instanceof Error ? err.message : String(err), type: "api_error", param: null, code: "internal_error" } });
+      }
+    }
+
     const auth = req.headers.authorization || "";
     if (auth !== `Bearer ${token}`) {
       return sendJson(res, 401, { ok: false, error: "Unauthorized" });
     }
 
     try {
-      const urlPath = (req.url || "/").split("?")[0];
 
       // ==================== GLOBAL ROUTES ====================
       if (req.method === "GET" && urlPath === "/health") {
@@ -435,7 +456,7 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
 
   return new Promise((resolve, reject) => {
     server.once("error", reject);
-    server.listen(port, "127.0.0.1", () => resolve({ server, port, tokenPath }));
+    server.listen(port, "127.0.0.1", () => resolve({ server, port, tokenPath, openai }));
   });
 }
 

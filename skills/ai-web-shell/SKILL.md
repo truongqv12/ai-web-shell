@@ -173,6 +173,20 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 - **Timeout & Recovery**: `collect` on timeout returns `{ ok: false, timed_out: true, status: "in_progress", resume_hint }` while the job keeps running; `ai-cli fetch <job_id|chat_url>` works uniformly across `aistudio`, `gemini`, and `chatgpt`.
 - **UI-change resilience**: selectors live in `src/providers/aistudio_selectors.js` with ordered fallbacks; hot-fix without rebuilding via `%APPDATA%\ai-web-shell\selectors.override.json` (`{ "aistudio": { "<key>": ["..."] } }`), and diagnose with `ai-cli aistudio doctor`. Answers are read from the `GenerateContent` RPC (not the DOM).
 
+## OpenAI-Compatible API (`http://127.0.0.1:19450/v1`)
+
+Runs inside the System Tray shell with a **persistent API key** (`%APPDATA%\ai-web-shell\openai.key`) for **Cline, Roo Code, OpenCode, Continue, Cursor, Aider**, or any OpenAI SDK:
+
+| Goal | Command |
+| --- | --- |
+| Status, Base URL & API key | `& $AI openai status` · `& $AI openai key [--rotate]` |
+| Enable / Disable `/v1/*` live | `& $AI openai start` · `& $AI openai stop` *(or System Tray checkbox)* |
+| Start with Windows (hidden in Tray) | `& $AI openai autostart on` *(or `off`)* |
+| Default failover on all-429 | `& $AI openai fallback gemini,chatgpt` *(or `none`)* |
+
+- **Model syntax**: `[<account>@][<provider>/]<model>[:<effort>]` — e.g. `aistudio/helium`, `aistudio/hydrogen:high`, `work@aistudio/neon:medium`, `gemini/carbon`, `chatgpt/gpt-6.2`.
+- **Coding Agent features**: SSE streaming (`stream: true`, `include_usage`, 10s `: keepalive`), Prompt-based Tool-Call Shim (`tools` / `tool_choice` → `tool_calls` + `role: "tool"`), `response_format` (`json_object` / `json_schema`), `reasoning_effort`, multimodal base64 `image_url`, **Hybrid Smart Prefix Reuse** (`x-aiws-reused: true`, ~2.6s/turn), and automatic 15-min cooldown + multi-account Google rotation on `429`.
+
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 
 | Goal | Command |

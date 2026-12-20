@@ -1,4 +1,4 @@
-const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell } = require("electron");
+const { app, BrowserWindow, Menu, Tray, ipcMain, nativeImage, shell, clipboard } = require("electron");
 const path = require("node:path");
 const { WorkerManager: GeminiWorkerManager } = require("./providers/gemini_manager");
 const { ChatGPTWorkerManager } = require("./providers/chatgpt_manager");
@@ -191,9 +191,18 @@ if (!gotLock) {
     if (!argv.includes("--hidden")) openSignInDialog();
   });
 
+  function applyAutostart(enabled) {
+    try {
+      if (process.platform === "win32" || process.platform === "darwin") {
+        app.setLoginItemSettings({ openAtLogin: Boolean(enabled), args: ["--hidden"] });
+      }
+    } catch {}
+  }
+
   function rebuildTrayMenu() {
     if (!tray || tray.isDestroyed() || !registry) return;
     const accounts = registry.list();
+    const oaiCfg = loopback && loopback.openai ? loopback.openai.store.getConfig() : { enabled: true, autostart: false };
     const accountSubmenu = (provider, family) =>
       accounts[family].accounts.map((a) => ({
         label: `${a.name}${a.label ? ` (${a.label})` : ""}${a.is_default ? "  ★" : ""}`,
@@ -205,6 +214,37 @@ if (!gotLock) {
     tray.setContextMenu(
       Menu.buildFromTemplate([
         { label: "Sign In / Import Cookies (Gemini & ChatGPT)", click: () => openSignInDialog() },
+        { type: "separator" },
+        {
+          label: `OpenAI API: ${oaiCfg.enabled ? "ON" : "OFF"} (127.0.0.1:${LOOPBACK_PORT}/v1)`,
+          type: "checkbox",
+          checked: Boolean(oaiCfg.enabled),
+          click: (item) => {
+            if (loopback && loopback.openai) {
+              loopback.openai.store.setConfig({ enabled: Boolean(item.checked) });
+              rebuildTrayMenu();
+            }
+          },
+        },
+        {
+          label: "Copy OpenAI API Key",
+          click: () => {
+            if (loopback && loopback.openai) {
+              clipboard.writeText(loopback.openai.store.ensureKey());
+            }
+          },
+        },
+        {
+          label: "Start with Windows (Hidden in Tray)",
+          type: "checkbox",
+          checked: Boolean(oaiCfg.autostart),
+          click: (item) => {
+            const on = Boolean(item.checked);
+            if (loopback && loopback.openai) loopback.openai.store.setConfig({ autostart: on });
+            applyAutostart(on);
+            rebuildTrayMenu();
+          },
+        },
         { type: "separator" },
         { label: "Gemini Accounts", submenu: accountSubmenu("gemini", "google") },
         { label: "AI Studio Accounts", submenu: accountSubmenu("aistudio", "google") },
@@ -234,7 +274,6 @@ if (!gotLock) {
     const icon = nativeImage.createFromPath(path.join(path.dirname(__dirname), "assets", "icon.png"));
     tray = new Tray(icon);
     tray.setToolTip("AI Web Shell (Gemini Ultra + AI Studio + ChatGPT — multi-account)");
-    rebuildTrayMenu();
 
     loopback = await startLoopbackServer({
       port: LOOPBACK_PORT,
@@ -245,7 +284,12 @@ if (!gotLock) {
       getUnifiedMemory: () => pool.get("gemini").getMemoryMetrics(),
       onQuit: () => gracefulQuit(),
       onAccountsChanged: () => rebuildTrayMenu(),
+      onOpenAIConfigChanged: (cfg) => {
+        applyAutostart(cfg.autostart);
+        rebuildTrayMenu();
+      },
     });
+    rebuildTrayMenu();
 
     // True Lazy-Load: when started with --hidden, open ZERO renderers until a provider is actually called!
     if (!START_HIDDEN) {

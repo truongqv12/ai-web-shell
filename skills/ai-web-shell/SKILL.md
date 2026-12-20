@@ -72,8 +72,43 @@ Whenever the user asks to use **"model xịn" / "model cao nhất" / "tư duy ca
      & $AI fetch "<chat_url|conversation_id|job_id>" --out-md ".\scratch\result.md" --timeout 300
      ```
   3. **If `run` or `collect` returns `"timed_out": true`**: **NEVER re-submit the same prompt!** The JSON already includes `chat_url`, `conversation_id`, `job_id`, and `resume_hint`, and is saved in `ai-cli sessions`. Simply wait and call `ai-cli fetch <conversation_id|chat_url> --out-md <file.md>`.
-  4. **ALWAYS pass `--out-md <file.md>`** on `run`, `collect`, `read`, or `fetch` so `ai-cli` writes the complete UTF-8 Markdown directly to disk (automatically merging all consecutive multi-chunk GPT-6 assistant replies). **NEVER write ad-hoc PowerShell/Python JSON-parsing one-liners** to extract text from `ai-cli` output.
+  4. **ALWAYS pass `--out-md <file.md>`** on `run`, `collect`, `read`, or `fetch` so `ai-cli` writes the complete UTF-8 Markdown directly to disk (automatically merging all consecutive multi-chunk GPT-6.2 assistant replies). **NEVER write ad-hoc PowerShell/Python JSON-parsing one-liners** to extract text from `ai-cli` output.
   5. **Avoid concurrent `ai-cli` tool calls against an agent-spawned daemon**: When an agent spawns `AIWebShell.exe` inside a `run_command` call, Windows Job Object kills child processes when THAT `run_command` exits — which can drop a parallel `run_command` with `ECONNRESET`. Run `submit`/`fetch` sequentially (or inside a single shell script) unless `ai-cli warm all` is already running in an external terminal!
+
+## Provider Selection & Direct CLI Playbook (Chuyển ngữ cảnh đa nguồn)
+
+| Khi cần... | Dùng lệnh CLI trực tiếp |
+| --- | --- |
+| Chat/code nhanh, sạch, ăn quota Pro/Ultra, có `--system` & token usage thật | `ai-cli aistudio run --model helium\|neon\|carbon` (`-c`, `-f`, `--fallback gemini,chatgpt`) |
+| Đọc/nối tiếp chat có sẵn trên `gemini.google.com/app/<id>`, tạo ảnh/Veo video/nhạc/Deep Research/Nhiệm vụ | `ai-cli gemini read\|run\|submit\|check\|pull` |
+| Quản lý **Projects** dài hạn (Instructions + Sources), đọc nhanh <500ms, GPT-6.2 | `ai-cli chatgpt project-create\|project-add-files\|run --project` |
+| Xuất voiceover YouTube `$0` (70 giọng đa ngôn ngữ, batch `voice_script.json` `-14 LUFS`) | `ai-cli tts --script voice_script.json --loudnorm` |
+| Cắm vào Coding Agent ngoài (OpenCode, Hermes, Cline, Roo, Continue, Cursor) | `ai-cli openai start` → dùng `http://127.0.0.1:19450/v1` |
+
+### Ví dụ luồng CLI chuẩn: Chuyển 1 chat ý tưởng trên Gemini sang dự án/app chuyên nghiệp trên AI Studio
+
+```powershell
+# Bước 1: Đọc toàn bộ lịch sử chat Gemini hiện có ra file Markdown sạch
+& $AI gemini read "https://gemini.google.com/app/<chat_id>" --out-md .\project\gemini_context.md
+
+# Bước 2: Nạp ngữ cảnh vào AI Studio (neon cho coding/app, carbon cho kiến trúc cao cấp) để thiết kế spec/app
+& $AI aistudio run --model neon --effort medium `
+  --system "You are a principal product & software architect. Output structured, production-ready specs." `
+  -f .\project\gemini_context.md `
+  --prompt-file .\project\brief.txt `
+  --fallback gemini,chatgpt `
+  --out-md .\project\app_spec.md
+
+# Bước 3: Tinh chỉnh tiếp trong CÙNG phiên AI Studio (~2-4s, không reload trang)
+& $AI aistudio run -c "Bổ sung luồng quản lý cảnh và xuất voice_script.json cho TTS" --out-md .\project\app_spec_v2.md
+
+# Bước 4 (tùy chọn): Đồng bộ sang ChatGPT Project để lưu knowledge base, hoặc sinh voiceover/media
+& $AI chatgpt project-create "YouTube Studio"
+& $AI chatgpt project-add-files --project "YouTube Studio" --file .\project\app_spec_v2.md
+& $AI tts --script .\project\voice_script.json --out .\project\audio --loudnorm
+```
+
+> **Nguyên tắc vàng khi dùng CLI:** luôn lưu kết quả bằng `--out-md`, truyền ngữ cảnh bằng `-f` / `--pack` (không dán tay đoạn dài vào prompt), dùng `-c` hoặc `--chat-url` để giữ phiên, và nếu gặp `timed_out: true` thì gọi `ai-cli fetch <job_id|chat_url>` (tuyệt đối không gửi lại prompt).
 
 ## Mandatory Rich Context & Auto-Attach Policy (Code + UI Screenshots + Long Briefs)
 

@@ -120,7 +120,17 @@ function sha256(s) {
   return crypto.createHash("sha256").update(String(s || "")).digest("hex").slice(0, 24);
 }
 
-function sendOpenAIError(res, status, message, type = "api_error", code = null, param = null) {
+function openaiBaseHeaders(extra = {}) {
+  return {
+    "x-request-id": `req_${crypto.randomBytes(12).toString("hex")}`,
+    "openai-version": "2020-10-01",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Expose-Headers": "x-request-id, x-aiws-provider, x-aiws-account, x-aiws-reused, retry-after",
+    ...extra,
+  };
+}
+
+function sendOpenAIError(res, status, message, type = "api_error", code = null, param = null, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify({
     error: {
@@ -130,23 +140,27 @@ function sendOpenAIError(res, status, message, type = "api_error", code = null, 
       code: code || type,
     },
   });
-  res.writeHead(status, {
+  const headers = openaiBaseHeaders({
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": Buffer.byteLength(body),
-    "Access-Control-Allow-Origin": "*",
+    ...(status === 429 ? { "Retry-After": "60" } : {}),
+    ...extraHeaders,
   });
+  res.writeHead(status, headers);
   res.end(body);
 }
 
 function sendOpenAIJson(res, status, payload, extraHeaders = {}) {
   if (res.writableEnded || res.destroyed) return;
   const body = JSON.stringify(payload);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": Buffer.byteLength(body),
-    "Access-Control-Allow-Origin": "*",
-    ...extraHeaders,
-  });
+  res.writeHead(
+    status,
+    openaiBaseHeaders({
+      "Content-Type": "application/json; charset=utf-8",
+      "Content-Length": Buffer.byteLength(body),
+      ...extraHeaders,
+    })
+  );
   res.end(body);
 }
 
@@ -586,19 +600,19 @@ function applyStopSequences(text, stop) {
 
 function mapUsage(rawUsage) {
   const u = rawUsage && typeof rawUsage === "object" ? rawUsage : {};
-  const prompt = Number(u.prompt_tokens || 0);
-  const completion = Number(u.output_tokens || u.completion_tokens || 0);
-  const thoughts = Number(u.thought_tokens || 0);
-  const total = Number(u.total_tokens || prompt + completion + thoughts);
-  const out = {
+  const prompt = Math.max(0, Number(u.prompt_tokens || 0));
+  const output = Math.max(0, Number(u.output_tokens || u.completion_tokens || 0));
+  const thoughts = Math.max(0, Number(u.thought_tokens || 0));
+  // OpenAI spec: completion_tokens includes reasoning_tokens so prompt_tokens + completion_tokens === total_tokens
+  const completion = output + thoughts;
+  const total = Math.max(prompt + completion, Number(u.total_tokens || 0));
+  return {
     prompt_tokens: prompt,
     completion_tokens: completion,
     total_tokens: total,
+    prompt_tokens_details: { cached_tokens: 0 },
+    completion_tokens_details: { reasoning_tokens: thoughts },
   };
-  if (thoughts > 0) {
-    out.completion_tokens_details = { reasoning_tokens: thoughts };
-  }
-  return out;
 }
 
 // ------------------------------------------------------------------ SSE Writer
@@ -608,40 +622,52 @@ function writeSseChunk(res, obj) {
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
-function streamOpenAIResult(res, { id, created, model, content, tool_calls, finish_reason, usage, includeUsage }) {
+function streamOpenAIResult(res, { id, created, model, content, thoughts, tool_calls, finish_reason, usage, includeUsage }) {
   if (res.writableEnded || res.destroyed) return;
 
-  // 1. Opening role delta
-  writeSseChunk(res, {
+  const base = {
     id,
     object: "chat.completion.chunk",
     created,
     model,
-    choices: [{ index: 0, delta: { role: "assistant", content: "" }, finish_reason: null }],
+    system_fingerprint: "fp_aiws",
+    ...(includeUsage ? { usage: null } : {}),
+  };
+
+  // 1. Opening role delta (content: null when only tool_calls are emitted, matching official OpenAI)
+  const hasToolsOnly = Boolean(tool_calls && tool_calls.length && !content);
+  writeSseChunk(res, {
+    ...base,
+    choices: [{ index: 0, delta: { role: "assistant", content: hasToolsOnly ? null : "" }, logprobs: null, finish_reason: null }],
   });
 
-  // 2. Content deltas (chunked cleanly for streaming UIs)
-  if (content) {
-    const step = 64;
-    for (let i = 0; i < content.length; i += step) {
+  // 2. Optional reasoning_content delta (supported natively by OpenCode / Vercel AI SDK / Hermes)
+  if (thoughts) {
+    const step = 128;
+    for (let i = 0; i < thoughts.length; i += step) {
       writeSseChunk(res, {
-        id,
-        object: "chat.completion.chunk",
-        created,
-        model,
-        choices: [{ index: 0, delta: { content: content.slice(i, i + step) }, finish_reason: null }],
+        ...base,
+        choices: [{ index: 0, delta: { reasoning_content: thoughts.slice(i, i + step) }, logprobs: null, finish_reason: null }],
       });
     }
   }
 
-  // 3. Tool calls deltas (OpenAI streaming spec: id+name first, then arguments)
+  // 3. Content deltas (chunked cleanly for streaming UIs)
+  if (content) {
+    const step = 64;
+    for (let i = 0; i < content.length; i += step) {
+      writeSseChunk(res, {
+        ...base,
+        choices: [{ index: 0, delta: { content: content.slice(i, i + step) }, logprobs: null, finish_reason: null }],
+      });
+    }
+  }
+
+  // 4. Tool calls deltas (OpenAI streaming spec: id+name first, then arguments)
   if (tool_calls && tool_calls.length) {
     tool_calls.forEach((tc, idx) => {
       writeSseChunk(res, {
-        id,
-        object: "chat.completion.chunk",
-        created,
-        model,
+        ...base,
         choices: [
           {
             index: 0,
@@ -655,15 +681,13 @@ function streamOpenAIResult(res, { id, created, model, content, tool_calls, fini
                 },
               ],
             },
+            logprobs: null,
             finish_reason: null,
           },
         ],
       });
       writeSseChunk(res, {
-        id,
-        object: "chat.completion.chunk",
-        created,
-        model,
+        ...base,
         choices: [
           {
             index: 0,
@@ -675,6 +699,7 @@ function streamOpenAIResult(res, { id, created, model, content, tool_calls, fini
                 },
               ],
             },
+            logprobs: null,
             finish_reason: null,
           },
         ],
@@ -682,22 +707,20 @@ function streamOpenAIResult(res, { id, created, model, content, tool_calls, fini
     });
   }
 
-  // 4. Final finish_reason chunk
+  // 5. Final finish_reason chunk
   writeSseChunk(res, {
-    id,
-    object: "chat.completion.chunk",
-    created,
-    model,
-    choices: [{ index: 0, delta: {}, finish_reason }],
+    ...base,
+    choices: [{ index: 0, delta: {}, logprobs: null, finish_reason }],
   });
 
-  // 5. Optional usage-only chunk (stream_options.include_usage)
+  // 6. Optional usage-only chunk (stream_options.include_usage)
   if (includeUsage && usage) {
     writeSseChunk(res, {
       id,
       object: "chat.completion.chunk",
       created,
       model,
+      system_fingerprint: "fp_aiws",
       choices: [],
       usage,
     });
@@ -956,8 +979,19 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     const spec = parseModelSpec(body.model, body.reasoning_effort || "", headerAccount);
     const isStream = Boolean(body.stream);
     const includeUsage = Boolean(body.stream_options && body.stream_options.include_usage);
-    const tools = Array.isArray(body.tools) ? body.tools : [];
-    const toolChoice = body.tool_choice ?? "auto";
+    // Support both modern `tools`/`tool_choice` and legacy `functions`/`function_call`
+    let tools = Array.isArray(body.tools) ? body.tools : [];
+    if (!tools.length && Array.isArray(body.functions) && body.functions.length) {
+      tools = body.functions.map((fn) => ({ type: "function", function: fn }));
+    }
+    let toolChoice = body.tool_choice;
+    if (toolChoice === undefined && body.function_call !== undefined) {
+      if (typeof body.function_call === "string") toolChoice = body.function_call;
+      else if (body.function_call && typeof body.function_call === "object" && body.function_call.name) {
+        toolChoice = { type: "function", function: { name: body.function_call.name } };
+      }
+    }
+    if (toolChoice === undefined) toolChoice = "auto";
     const parallelToolCalls = body.parallel_tool_calls !== false;
     const responseFormat = body.response_format || null;
     const stop = body.stop || null;
@@ -993,36 +1027,58 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
     let clientAborted = false;
     let keepaliveTimer = null;
-    // Use res.on('close') (NOT req.on('close')): in Node 18+/22 req emits 'close' as soon as body is read.
-    res.on("close", () => {
-      if (!res.writableEnded) clientAborted = true;
+    let sseDelayTimer = null;
+    const clearSseTimers = () => {
+      if (sseDelayTimer) {
+        clearTimeout(sseDelayTimer);
+        sseDelayTimer = null;
+      }
       if (keepaliveTimer) {
         clearInterval(keepaliveTimer);
         keepaliveTimer = null;
       }
+    };
+    // Use res.on('close') (NOT req.on('close')): in Node 18+/22 req emits 'close' as soon as body is read.
+    res.on("close", () => {
+      if (!res.writableEnded) clientAborted = true;
+      clearSseTimers();
     });
 
-    // For streaming requests, start SSE response immediately with keep-alives so IDEs don't time out during thinking
+    // Defer SSE header flush by 5s so fast upstream errors (401/429) return real HTTP status codes
+    // for OpenCode/Hermes SDK retry logic, while longer runs (>5s) emit : keepalive every 10s.
     let sseStarted = false;
     const startSse = (headers = {}) => {
       if (sseStarted || clientAborted || res.writableEnded) return;
+      if (sseDelayTimer) {
+        clearTimeout(sseDelayTimer);
+        sseDelayTimer = null;
+      }
       sseStarted = true;
-      res.writeHead(200, {
-        "Content-Type": "text/event-stream; charset=utf-8",
-        "Cache-Control": "no-cache, no-transform",
-        Connection: "keep-alive",
-        "X-Accel-Buffering": "no",
-        "Access-Control-Allow-Origin": "*",
-        ...headers,
-      });
+      res.writeHead(
+        200,
+        openaiBaseHeaders({
+          "Content-Type": "text/event-stream; charset=utf-8",
+          "Cache-Control": "no-cache, no-transform",
+          Connection: "keep-alive",
+          "X-Accel-Buffering": "no",
+          ...headers,
+        })
+      );
       keepaliveTimer = setInterval(() => {
         if (clientAborted || res.writableEnded || res.destroyed) {
-          clearInterval(keepaliveTimer);
-          keepaliveTimer = null;
+          clearSseTimers();
           return;
         }
         res.write(": keepalive\n\n");
       }, KEEPALIVE_MS);
+    };
+    const scheduleSse = (headers = {}) => {
+      if (!isStream || sseStarted || sseDelayTimer || clientAborted) return;
+      sseDelayTimer = setTimeout(() => {
+        sseDelayTimer = null;
+        startSse(headers);
+        if (sseStarted && !clientAborted && !res.writableEnded) res.write(": keepalive\n\n");
+      }, 5000);
     };
 
     // Pending late-save hook: if AI Studio finishes /prompts/<id> after the 1.2s sync wait, backfill chatUrl on prefixCache.
@@ -1055,7 +1111,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         } else {
           const firstMatch = findPrefixMatch(candidates[0], spec.normalizedModel, spec.effort, systemHash, turns);
           if (isStream) {
-            startSse({
+            scheduleSse({
               "x-aiws-provider": "aistudio",
               "x-aiws-account": candidates[0],
               "x-aiws-reused": firstMatch ? "true" : "false",
@@ -1108,7 +1164,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         }
       } else {
         if (isStream) {
-          startSse({ "x-aiws-provider": spec.provider, "x-aiws-account": spec.account || "main", "x-aiws-reused": "false" });
+          scheduleSse({ "x-aiws-provider": spec.provider, "x-aiws-account": spec.account || "main", "x-aiws-reused": "false" });
         }
         try {
           const r = await executeOnProvider({
@@ -1140,7 +1196,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       // Optional cross-provider fallback (only if opted in via x-ai-fallback or openai.json)
       if (!result && !clientAborted && fallbackChain.length) {
         if (isStream && !sseStarted) {
-          startSse({ "x-aiws-provider": fallbackChain[0], "x-aiws-account": "main", "x-aiws-reused": "false" });
+          scheduleSse({ "x-aiws-provider": fallbackChain[0], "x-aiws-account": "main", "x-aiws-reused": "false" });
         }
         for (const fbProvider of fallbackChain) {
           if (clientAborted) return;
@@ -1171,10 +1227,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         }
       }
 
-      if (keepaliveTimer) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = null;
-      }
+      clearSseTimers();
       if (clientAborted) return;
 
       if (!result) {
@@ -1240,6 +1293,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       const finish_reason = parsedToolCalls.length ? "tool_calls" : "stop";
       const usage = mapUsage(result.usage);
       const modelOut = body.model || `${usedProvider}/${spec.normalizedModel || spec.model}`;
+      const thoughts = result.thoughts ? String(result.thoughts) : "";
 
       if (isStream) {
         if (!sseStarted) {
@@ -1248,16 +1302,14 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             "x-aiws-account": usedAccount,
             "x-aiws-reused": result.reused ? "true" : "false",
           });
-          if (keepaliveTimer) {
-            clearInterval(keepaliveTimer);
-            keepaliveTimer = null;
-          }
+          clearSseTimers();
         }
         return streamOpenAIResult(res, {
           id,
           created,
           model: modelOut,
           content: finalContent,
+          thoughts,
           tool_calls: parsedToolCalls,
           finish_reason,
           usage,
@@ -1268,7 +1320,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       const message = {
         role: "assistant",
         content: finalContent,
+        refusal: null,
       };
+      if (thoughts) message.reasoning_content = thoughts;
       if (parsedToolCalls.length) message.tool_calls = parsedToolCalls;
 
       return sendOpenAIJson(
@@ -1279,7 +1333,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           object: "chat.completion",
           created,
           model: modelOut,
-          choices: [{ index: 0, message, finish_reason }],
+          system_fingerprint: "fp_aiws",
+          choices: [{ index: 0, message, logprobs: null, finish_reason }],
           usage,
         },
         {
@@ -1289,10 +1344,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         }
       );
     } finally {
-      if (keepaliveTimer) {
-        clearInterval(keepaliveTimer);
-        keepaliveTimer = null;
-      }
+      clearSseTimers();
       // Clean up decoded base64 temp files
       for (const fp of tempFiles) {
         try {
@@ -1362,10 +1414,11 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
     if (!urlPath.startsWith("/v1/")) return false;
 
-    // Auth check: accept persistent openai.key OR loopback.token
-    const auth = String(req.headers.authorization || "");
+    // Auth check: accept persistent openai.key OR loopback.token (case-insensitive Bearer prefix)
+    const authMatch = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
+    const providedKey = authMatch ? authMatch[1].trim() : "";
     const expectedKey = store.ensureKey();
-    if (auth !== `Bearer ${expectedKey}` && auth !== `Bearer ${loopbackToken}`) {
+    if (!providedKey || (providedKey !== expectedKey && providedKey !== loopbackToken)) {
       sendOpenAIError(res, 401, "Invalid API key provided.", "authentication_error", "invalid_api_key");
       return true;
     }

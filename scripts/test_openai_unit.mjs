@@ -268,9 +268,16 @@ try {
     });
     assert.equal(r1.status, 200);
     assert.equal(r1.headers.get("x-aiws-reused"), "false");
+    assert.match(r1.headers.get("x-request-id") || "", /^req_/);
+    assert.equal(r1.json.system_fingerprint, "fp_aiws");
+    assert.equal(r1.json.choices[0].logprobs, null);
+    assert.equal(r1.json.choices[0].message.refusal, null);
     assert.equal(r1.json.usage.prompt_tokens, 12);
-    assert.equal(r1.json.usage.completion_tokens, 7);
+    assert.equal(r1.json.usage.completion_tokens, 10); // 7 output + 3 reasoning (OpenAI spec)
+    assert.equal(r1.json.usage.total_tokens, 22);
+    assert.equal(r1.json.usage.prompt_tokens + r1.json.usage.completion_tokens, r1.json.usage.total_tokens);
     assert.equal(r1.json.usage.completion_tokens_details.reasoning_tokens, 3);
+    assert.equal(r1.json.usage.prompt_tokens_details.cached_tokens, 0);
     const a1 = r1.json.choices[0].message.content;
 
     // Turn 2 extending exact same conversation -> MUST reuse!
@@ -605,6 +612,67 @@ try {
       delete mockBehavior.byAccount.main;
       srv4.close();
       fs.rmSync(tmp4, { recursive: true, force: true });
+    }
+  });
+
+  await test("HTTP: strict OpenCode/Hermes compliance (deferred SSE 429, Retry-After, reasoning_content, legacy functions, lowercase bearer)", async () => {
+    const tmp5 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit5-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp5, pool, registry, readJsonBody, port: 0 });
+    const k5 = rtr.store.ensureKey();
+    const srv5 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv5.listen(0, "127.0.0.1", res));
+    const p5 = srv5.address().port;
+    try {
+      // 1. Lowercase bearer + legacy functions + reasoning_content in SSE
+      mockBehavior.byAccount.main = async () => ({
+        ok: true,
+        text: '<tool_call>{"name":"read_f","arguments":{"p":"a.ts"}}</tool_call>',
+        thoughts: "Need to inspect a.ts first.",
+        usage: { prompt_tokens: 20, output_tokens: 10, thought_tokens: 5, total_tokens: 35 },
+      });
+      const r1 = await fetch(`http://127.0.0.1:${p5}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `bearer ${k5}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "aistudio/neon",
+          stream: true,
+          stream_options: { include_usage: true },
+          functions: [{ name: "read_f", parameters: { type: "object" } }],
+          function_call: "auto",
+          messages: [{ role: "user", content: "read a.ts" }],
+        }),
+      });
+      assert.equal(r1.status, 200);
+      assert.match(r1.headers.get("x-request-id") || "", /^req_/);
+      const raw = await r1.text();
+      const chunks = raw
+        .split("\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) => JSON.parse(l.slice(6)));
+      assert.equal(chunks[0].choices[0].delta.content, null); // tool-call-only opening chunk has content: null
+      assert.equal(chunks[0].choices[0].logprobs, null);
+      assert.equal(chunks[0].usage, null);
+      assert.ok(chunks.some((c) => c.choices?.[0]?.delta?.reasoning_content?.includes("inspect a.ts")));
+      const usageChunk = chunks.find((c) => c.usage);
+      assert.equal(usageChunk.usage.completion_tokens, 15); // 10 + 5
+
+      // 2. Fast 429 on stream:true MUST return real HTTP 429 + Retry-After (not HTTP 200 SSE!)
+      mockBehavior.byAccount.main = async () => ({ ok: false, error: "429 quota", error_code: "QUOTA_EXHAUSTED" });
+      mockBehavior.byAccount.acc2 = async () => ({ ok: false, error: "429 quota", error_code: "QUOTA_EXHAUSTED" });
+      const r2 = await fetch(`http://127.0.0.1:${p5}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${k5}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "aistudio/neon", stream: true, messages: [{ role: "user", content: "hi" }] }),
+      });
+      assert.equal(r2.status, 429);
+      assert.equal(r2.headers.get("retry-after"), "60");
+      const errJson = await r2.json();
+      assert.equal(errJson.error.code, "rate_limit_exceeded");
+    } finally {
+      delete mockBehavior.byAccount.main;
+      delete mockBehavior.byAccount.acc2;
+      srv5.close();
+      fs.rmSync(tmp5, { recursive: true, force: true });
     }
   });
 } finally {

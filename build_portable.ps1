@@ -13,15 +13,18 @@ $ElectronDist = if (Test-Path (Join-Path $LocalElectronDist "electron.exe")) { $
 $ReusePortableRuntime = (-not $ElectronDist) -and (Test-Path (Join-Path $OutDir "AIWebShell.exe"))
 
 if (-not $ElectronDist -and -not $ReusePortableRuntime) {
-    throw "Electron dist not found. Run 'npm install' inside $ShellDir first."
+    throw "Electron dist not found. Run 'npm install' and 'npx --no install-electron' inside $ShellDir first."
 }
 
 Write-Host "[1/5] Preparing $OutDir ..."
-$running = Get-Process -Name "AIWebShell" -ErrorAction SilentlyContinue
+$targetExecutable = Join-Path $OutDir "AIWebShell.exe"
+$running = Get-Process -Name "AIWebShell" -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $targetExecutable }
 if ($running) {
-    Write-Host "      Stopping running AIWebShell process(es) before build..."
-    $running | Stop-Process -Force -ErrorAction SilentlyContinue
-    Start-Sleep -Milliseconds 1200
+    throw "The target portable app is running. Quit it before rebuilding, or build from a separate checkout."
+}
+$outputFiles = Get-ChildItem -LiteralPath (Join-Path $OutDir "outputs") -Recurse -File -Force -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($outputFiles) {
+    throw "The build target contains user outputs. Build from a clean checkout to preserve them."
 }
 if ($ReusePortableRuntime) {
     Write-Host "[2/5] Reusing existing Electron runtime in $OutDir (cleaning app & outputs) ..."
@@ -92,20 +95,10 @@ if (Test-Path $InstallerSrc) {
     Copy-Item -Path $InstallerSrc -Destination (Join-Path $OutDir "install.ps1") -Force
 }
 
-$RepoSkillSrc = Join-Path $ShellDir "skills\ai-web-shell\SKILL.md"
-$UserSkillSrc = Join-Path $env:USERPROFILE ".gemini\config\skills\ai-web-shell\SKILL.md"
-$SkillSrc = if (Test-Path $UserSkillSrc) { $UserSkillSrc } else { $RepoSkillSrc }
-if (Test-Path $SkillSrc) {
-    $SkillDstDir = Join-Path $OutDir "skills\ai-web-shell"
-    New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
-    Copy-Item -Path $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
-    # Keep repo copy in sync when building from dev machine
-    $RepoSkillDir = Join-Path $ShellDir "skills\ai-web-shell"
-    New-Item -ItemType Directory -Path $RepoSkillDir -Force | Out-Null
-    if ($SkillSrc -ne $RepoSkillSrc) {
-        Copy-Item -Path $SkillSrc -Destination $RepoSkillSrc -Force
-    }
-}
+$SkillSrc = Join-Path $ShellDir "skills\ai-web-shell\SKILL.md"
+$SkillDstDir = Join-Path $OutDir "skills\ai-web-shell"
+New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
+Copy-Item -LiteralPath $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
 
 $PortableReadme = @"
 === AI Web Shell v$Version (Unified Portable CLI — Gemini Ultra + ChatGPT Projects) ===
@@ -120,6 +113,7 @@ Quick Install on a New Windows PC:
    -> Sets AI_CLI env var, adds folder to User PATH, and installs/links 'ai-web-shell' skill
       to Antigravity (.gemini), Claude Code (.claude), Codex (.codex), Cursor (.cursor), and .agents.
 3. Run 'START_AI_SHELL.cmd' to sign in or import cookies for Gemini & ChatGPT (1 time only).
+4. For Pi on Windows, see https://github.com/truongqv12/ai-web-shell/blob/main/docs/pi.md
 
 Quick Examples:
   ai-cli status --start

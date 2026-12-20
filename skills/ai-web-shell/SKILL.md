@@ -217,6 +217,8 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 
 ## OpenAI-Compatible API (`http://127.0.0.1:19450/v1`)
 
+[Pi on Windows setup](https://github.com/truongqv12/ai-web-shell/blob/main/docs/pi.md) covers model registration, local key lookup and API startup.
+
 Runs inside the System Tray shell with a **persistent API key** (`%APPDATA%\ai-web-shell\openai.key`) for **Cline, Roo Code, OpenCode, Continue, Cursor, Aider**, or any OpenAI SDK:
 
 | Goal | Command |

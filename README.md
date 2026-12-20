@@ -35,6 +35,8 @@ irm https://raw.githubusercontent.com/truongqv12/ai-web-shell/main/install.ps1 |
 ```
 Automatically downloads the latest `AIWebShell-Portable-*-win-x64.zip` from GitHub Releases into `%LOCALAPPDATA%\AIWebShell`, sets `AI_CLI` & `PATH`, and installs/links the **`ai-web-shell`** skill to **Antigravity (`.gemini`), Claude Code (`.claude`), Codex (`.codex`), Cursor (`.cursor`), and `.agents`**.
 
+For an upgrade, run `ai-cli quit` and back up any files you need from the install folder, including `outputs\`. The online installer replaces the install folder. The shared login profiles in `%APPDATA%\ai-web-shell` are kept.
+
 ### Option 2: Manual Portable ZIP Download
 1. Download `AIWebShell-Portable-v1.2.3-win-x64.zip` from [GitHub Releases](https://github.com/truongqv12/ai-web-shell/releases).
 2. Extract anywhere (e.g. `C:\Tools\AIWebShell`).
@@ -54,11 +56,17 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\install.ps1 -SkillOnly
 
 ---
 
+## Connect a Coding Agent
+
+- [Configure Pi on Windows](docs/pi.md) for AI Studio Neon, Helium and Carbon.
+- For other OpenAI-compatible clients, use `http://127.0.0.1:19450/v1` and the local key from `ai-cli openai key`. Discover model IDs through `/v1/models`.
+
 ## Build From Source (Windows)
 ```powershell
 git clone https://github.com/truongqv12/ai-web-shell.git
 cd ai-web-shell
 npm install
+npx --no install-electron
 npm run build:release
 ```
 Outputs:

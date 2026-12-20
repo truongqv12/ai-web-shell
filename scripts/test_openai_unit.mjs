@@ -548,6 +548,65 @@ try {
       fs.rmSync(tmp3, { recursive: true, force: true });
     }
   });
+
+  await test("HTTP: immediate Turn 2 hits Prefix Reuse via nav_gen even when Turn 1 chat_url is null", async () => {
+    const tmp4 = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-unit4-"));
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmp4, pool, registry, readJsonBody, port: 0 });
+    const k4 = rtr.store.ensureKey();
+    const srv4 = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv4.listen(0, "127.0.0.1", res));
+    const p4 = srv4.address().port;
+    const post4 = async (body) => {
+      const res = await fetch(`http://127.0.0.1:${p4}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${k4}`, "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      return { status: res.status, headers: res.headers, json: await res.json() };
+    };
+    try {
+      mockBehavior.byAccount.main = async () => ({
+        ok: true,
+        text: "OK",
+        usage: { prompt_tokens: 10, output_tokens: 1, total_tokens: 11 },
+        chat_url: null,
+        nav_gen: 7,
+      });
+      const r1 = await post4({
+        model: "aistudio/helium",
+        messages: [{ role: "user", content: "Remember ZEBRA-7" }],
+      });
+      assert.equal(r1.status, 200);
+      assert.equal(r1.headers.get("x-aiws-reused"), "false");
+
+      mockBehavior.byAccount.main = async (input) => {
+        assert.equal(input.continue_chat, true);
+        assert.equal(input.expected_nav_gen, 7);
+        return {
+          ok: true,
+          text: "ZEBRA-7",
+          usage: { prompt_tokens: 15, output_tokens: 2, total_tokens: 17 },
+          chat_url: "https://aistudio.google.com/prompts/late-saved-7",
+          nav_gen: 8,
+        };
+      };
+      const r2 = await post4({
+        model: "aistudio/helium",
+        messages: [
+          { role: "user", content: "Remember ZEBRA-7" },
+          { role: "assistant", content: "OK" },
+          { role: "user", content: "What was it?" },
+        ],
+      });
+      assert.equal(r2.status, 200);
+      assert.equal(r2.headers.get("x-aiws-reused"), "true");
+      assert.equal(r2.json.choices[0].message.content, "ZEBRA-7");
+    } finally {
+      delete mockBehavior.byAccount.main;
+      srv4.close();
+      fs.rmSync(tmp4, { recursive: true, force: true });
+    }
+  });
 } finally {
   server.close();
   fs.rmSync(tmpUserData, { recursive: true, force: true });

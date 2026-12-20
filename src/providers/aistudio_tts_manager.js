@@ -983,6 +983,7 @@ class AIStudioTTSManager {
       files: body.files || [],
       chat_url: body.chat_url || "",
       continue_chat: Boolean(body.continue_chat),
+      expected_nav_gen: Number(body.expected_nav_gen || 0),
       retries: body.retries,
       rpc_timeout_sec: body.rpc_timeout_sec,
       timeout_sec: body.timeout_sec,

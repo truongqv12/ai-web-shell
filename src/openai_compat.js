@@ -734,9 +734,27 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     return list.map((a) => a.name);
   }
 
+  function hasLiveNavGen(accountName, navGen) {
+    if (!navGen) return false;
+    try {
+      const mgr = pool.peek ? pool.peek("aistudio", accountName) : pool.get("aistudio", accountName);
+      const chat = mgr && (mgr._chat || mgr.chat);
+      if (!chat) return false;
+      if (typeof chat._navGen === "number") {
+        if (chat._navGen !== navGen) return false;
+        if (chat.chatWindow && typeof chat.chatWindow.isDestroyed === "function" && chat.chatWindow.isDestroyed()) return false;
+        return true;
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   function findPrefixMatch(accountName, modelId, effort, systemHash, turns) {
     const entry = prefixCache.get(accountName);
-    if (!entry || !entry.chatUrl) return null;
+    if (!entry) return null;
+    if (!entry.chatUrl && !hasLiveNavGen(accountName, entry.navGen)) return null;
     if (Date.now() - entry.updatedAt > PREFIX_TTL_MS) {
       prefixCache.delete(accountName);
       return null;
@@ -749,11 +767,11 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     for (let i = 0; i < k; i++) {
       if (turns[i].hash !== entry.turnHashes[i]) return null;
     }
-    return { chatUrl: entry.chatUrl, deltaTurns: turns.slice(k) };
+    return { chatUrl: entry.chatUrl || "", navGen: entry.navGen || 0, deltaTurns: turns.slice(k) };
   }
 
-  function savePrefixEntry(accountName, { chatUrl, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }) {
-    if (!chatUrl) return;
+  function savePrefixEntry(accountName, { chatUrl = "", navGen = 0, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }) {
+    if (!chatUrl && !navGen) return;
     const assistantTurnHash = sha256(
       JSON.stringify({
         r: "assistant",
@@ -765,7 +783,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       })
     );
     prefixCache.set(accountName, {
-      chatUrl,
+      chatUrl: chatUrl || "",
+      navGen: navGen || 0,
       modelId,
       effort,
       systemHash,
@@ -847,6 +866,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     fullPrompt,
     deltaPrompt,
     reuseChatUrl,
+    reuseNavGen,
     allFiles,
     deltaFiles,
     timeoutSec,
@@ -854,18 +874,20 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
   }) {
     if (provider === "aistudio") {
       const mgr = pool.get("aistudio", account);
-      if (reuseChatUrl) {
+      if (reuseChatUrl || reuseNavGen) {
         let r;
         try {
           r = await mgr.runTask({
             prompt: deltaPrompt,
             model,
             effort,
-            chat_url: reuseChatUrl,
+            chat_url: reuseChatUrl || "",
             continue_chat: true,
+            expected_nav_gen: reuseNavGen || 0,
             files: deltaFiles,
             timeout_sec: timeoutSec,
             retries: 1,
+            onLateChatUrl,
           });
         } catch (err) {
           prefixCache.delete(mgr.accountName);
@@ -1003,13 +1025,17 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       }, KEEPALIVE_MS);
     };
 
-    // Pending late-save hook: if AI Studio finishes /prompts/<id> after the 1.2s sync wait, still populate prefixCache!
-    let pendingPrefixPayload = null;
+    // Pending late-save hook: if AI Studio finishes /prompts/<id> after the 1.2s sync wait, backfill chatUrl on prefixCache.
     let lateChatUrl = "";
+    let savedPrefixAccount = "";
+    let savedNavGen = 0;
     const onLateChatUrl = (u) => {
       lateChatUrl = u;
-      if (pendingPrefixPayload) {
-        savePrefixEntry(pendingPrefixPayload.account, { ...pendingPrefixPayload, chatUrl: u });
+      if (savedPrefixAccount) {
+        const curEntry = prefixCache.get(savedPrefixAccount);
+        if (curEntry && (!savedNavGen || curEntry.navGen === savedNavGen)) {
+          curEntry.chatUrl = u;
+        }
       }
     };
 
@@ -1054,6 +1080,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                 fullPrompt,
                 deltaPrompt,
                 reuseChatUrl: match ? match.chatUrl : "",
+                reuseNavGen: match ? match.navGen : 0,
                 allFiles,
                 deltaFiles,
                 timeoutSec,
@@ -1093,6 +1120,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             fullPrompt,
             deltaPrompt: "",
             reuseChatUrl: "",
+            reuseNavGen: 0,
             allFiles,
             deltaFiles: [],
             timeoutSec,
@@ -1126,6 +1154,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
               fullPrompt,
               deltaPrompt: "",
               reuseChatUrl: "",
+              reuseNavGen: 0,
               allFiles,
               deltaFiles: [],
               timeoutSec,
@@ -1188,21 +1217,22 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         finalContent = cleanJsonOutput(finalContent, responseFormat);
       }
 
-      // Save prefix cache for AI Studio so the next turn reuses this chat (~2s!)
+      // Save prefix cache immediately (using chat_url OR live nav_gen) so immediate Turn 2 always reuses (~2s!)
       if (usedProvider === "aistudio") {
-        const effectiveUrl = result.chat_url || lateChatUrl;
-        const payload = {
-          account: usedAccount,
+        const effectiveUrl = result.chat_url || lateChatUrl || "";
+        const navGen = Number(result.nav_gen || 0);
+        savedPrefixAccount = usedAccount;
+        savedNavGen = navGen;
+        savePrefixEntry(usedAccount, {
           chatUrl: effectiveUrl,
+          navGen,
           modelId: spec.normalizedModel,
           effort: spec.effort,
           systemHash,
           turns,
           assistantText: finalContent,
           assistantToolCalls: parsedToolCalls,
-        };
-        if (effectiveUrl) savePrefixEntry(usedAccount, payload);
-        else pendingPrefixPayload = payload;
+        });
       }
 
       const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;

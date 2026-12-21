@@ -93,7 +93,7 @@ In a client that supports **OpenAI Chat Completions** and a custom base URL, set
 
 Follow the client-specific steps for [OpenCode](docs/clients.md#opencode), [Hermes Agent](docs/clients.md#hermes-agent), or [Pi](docs/pi.md). Use `ai-cli openai autostart on` if you want the gateway available at Windows sign-in.
 
-The gateway handles chat completions, SSE streaming, usage reporting, structured output, and prompt-based tool calls. AI Studio can reuse the current conversation for follow-up turns; the gateway can rotate eligible AI Studio accounts on quota errors. Cross-provider fallback is opt-in through `X-AI-Fallback` or `ai-cli openai fallback`.
+The gateway streams reasoning and text tokens in real time from AI Studio's RPC, handles usage reporting, structured output, and prompt-based tool calls, and runs up to 4 parallel conversation slots per Google account (`ai-cli openai concurrency <1..8>`) so multiple coding agents do not wait on each other or evict each other's active chat. It can also rotate eligible AI Studio accounts on quota errors; cross-provider fallback is opt-in through `X-AI-Fallback` or `ai-cli openai fallback`.
 
 Media generation, provider-specific Projects, and TTS run through the CLI. This gateway currently implements the OpenAI-compatible **Models** and **Chat Completions** endpoints.
 

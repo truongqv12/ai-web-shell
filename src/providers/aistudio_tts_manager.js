@@ -149,7 +149,12 @@ class AIStudioTTSManager {
   }
 
   async _runMaintenanceTick() {
-    if (this.quitting || this._activeTasks > 0 || this._queuedCount > 0) return;
+    if (this.quitting) return;
+    if (this._chat && typeof this._chat.pruneIdleSlots === "function") {
+      await this._chat.pruneIdleSlots().catch(() => {});
+    }
+    const chatBusy = Boolean(this._chat && this._chat.getPoolStats().busy_slots > 0);
+    if (this._activeTasks > 0 || this._queuedCount > 0 || chatBusy) return;
     const win = this.mainWindow;
     const chatWin = this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed() ? this._chat.chatWindow : null;
     const hasHiddenWin = (win && !win.isDestroyed() && !win.isVisible()) || (chatWin && !chatWin.isVisible());
@@ -254,7 +259,8 @@ class AIStudioTTSManager {
 
   async purgeMemory(options = {}) {
     const evict = Boolean(options.evict || options.evict_renderer);
-    if (evict && this._activeTasks === 0) {
+    const chatBusy = Boolean(this._chat && this._chat.getPoolStats().busy_slots > 0);
+    if (evict && this._activeTasks === 0 && !chatBusy) {
       const rec = await this.recycleRenderer({ recreate: false, reason: "explicit_evict" });
       return { purged: true, evicted: rec.recycled };
     }
@@ -265,11 +271,15 @@ class AIStudioTTSManager {
         purged = true;
       } catch {}
     }
-    if (this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed()) {
-      try {
-        this._chat.chatWindow.webContents.send("shell:purge-memory");
-        purged = true;
-      } catch {}
+    if (this._chat && Array.isArray(this._chat.slots)) {
+      for (const slot of this._chat.slots) {
+        if (slot.isAlive()) {
+          try {
+            slot.win.webContents.send("shell:purge-memory");
+            purged = true;
+          } catch {}
+        }
+      }
     }
     return { purged, evicted: false };
   }
@@ -277,6 +287,7 @@ class AIStudioTTSManager {
   async getStatus() {
     const win = this.mainWindow && !this.mainWindow.isDestroyed() ? this.mainWindow : null;
     const chatWin = this._chat && this._chat.chatWindow && !this._chat.chatWindow.isDestroyed() ? this._chat.chatWindow : null;
+    const chatPool = this._chat ? this._chat.getPoolStats() : { max_slots: 4, open_slots: 0, busy_slots: 0, queued_waiters: 0 };
     let url = null;
     let noApiKey = null;
     let model = null;
@@ -303,17 +314,18 @@ class AIStudioTTSManager {
     }
     return {
       ok: true,
-      architecture: "single-window-persistent",
+      architecture: "multi-slot-parallel-streaming",
       partition: this.partitionName,
       main_window_open: Boolean(win || chatWin),
       tts_window_open: Boolean(win),
       chat_window_open: Boolean(chatWin),
+      chat_pool: chatPool,
       main_window_visible: Boolean((win && win.isVisible()) || (chatWin && chatWin.isVisible())),
       url: url || (chatWin ? chatWin.webContents.getURL() : null),
       no_api_key_free_playground: noApiKey,
       detected_model: model,
-      queued_tasks: this._queuedCount,
-      active_tasks: this._activeTasks,
+      queued_tasks: this._queuedCount + chatPool.queued_waiters,
+      active_tasks: this._activeTasks + chatPool.busy_slots,
       tracked_jobs: this._chat ? this._chat.jobs.size : 0,
       total_jobs_completed: this.totalJobsCompleted,
       renderer_recycles: this.rendererRecycles,
@@ -989,6 +1001,9 @@ class AIStudioTTSManager {
       timeout_sec: body.timeout_sec,
       tag: body.tag || "",
       onLateChatUrl: body.onLateChatUrl,
+      onStream: body.onStream,
+      signal: body.signal,
+      max_slots: body.max_slots,
     };
   }
 

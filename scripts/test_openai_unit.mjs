@@ -16,6 +16,7 @@ import { createRequire } from "node:module";
 
 const require = createRequire(import.meta.url);
 const oai = require("../src/openai_compat");
+const aistudioChat = require("../src/providers/aistudio_chat_manager");
 
 let passed = 0;
 let failed = 0;
@@ -113,6 +114,37 @@ await test("cleanJsonOutput & applyStopSequences", () => {
   assert.equal(oai.cleanJsonOutput('```json\n{"ok":true}\n```', { type: "json_object" }), '{"ok":true}');
   assert.equal(oai.applyStopSequences("hello STOP world", "STOP"), "hello ");
   assert.equal(oai.applyStopSequences("abc END def STOP", ["STOP", "END"]), "abc ");
+});
+
+await test("Incremental JSPB Stream Parser: live chunks, thoughts + text deltas, sparse gRPC errors, instant envelope close", () => {
+  const deltas = [];
+  const parser = aistudioChat.createIncrementalGenerateParser((d) => deltas.push(d));
+
+  const partThought = '[[[[[[[[null,"**Thinking step 1**\\n",null,null,null,null,null,null,null,null,null,null,1]],"model"]]],null,[100,null,120,null,null,null,null,null,null,20]]';
+  const partText1 = ',[[[[[[null,"Hello real-time "]],"model"]]],null,[100,4,124,null,null,null,null,null,null,20]]';
+  const partText2 = ',[[[[[[null,"world!"]],"model"],1]],null,[100,8,128,null,null,null,null,null,null,20],null,null,null,null,"v1_resp"]]]';
+
+  // Feed in erratic sub-token network slices to prove resilience across chunk boundaries
+  const fullStream = partThought + partText1 + partText2;
+  for (let i = 0; i < fullStream.length; i += 17) {
+    parser.feed(fullStream.slice(i, i + 17));
+  }
+  assert.equal(parser.isComplete(), true, "outer envelope ]]] must close parser immediately");
+  assert.equal(deltas.length, 3);
+  assert.equal(deltas[0].thoughtDelta, "**Thinking step 1**\n");
+  assert.equal(deltas[1].textDelta, "Hello real-time ");
+  assert.equal(deltas[2].textDelta, "world!");
+  const snap = parser.snapshot();
+  assert.equal(snap.text, "Hello real-time world!");
+  assert.equal(snap.thoughts, "**Thinking step 1**\n");
+  assert.equal(snap.usage.output_tokens, 8);
+  assert.equal(snap.usage.thought_tokens, 20);
+
+  // Sparse gRPC error trailer `[,[7,"The caller does not have permission"]]`
+  const errParser = aistudioChat.createIncrementalGenerateParser();
+  errParser.feed('[,[7,"The caller does not have permission"]]');
+  assert.equal(errParser.isComplete(), true);
+  assert.deepEqual(errParser.snapshot().grpcError, { code: 7, message: "The caller does not have permission" });
 });
 
 // ------------------------------------------------------------------ 2. HTTP Integration Tests
@@ -673,6 +705,155 @@ try {
       delete mockBehavior.byAccount.acc2;
       srv5.close();
       fs.rmSync(tmp5, { recursive: true, force: true });
+    }
+  });
+
+  await test("HTTP: Real-Time SSE Streaming Controller streams prose live & holds back <tool_call> without XML leak", async () => {
+    const tmpSse = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-live-sse-"));
+    const streamArrivalTimes = [];
+    const customPool = {
+      get() {
+        return {
+          accountName: "main",
+          async runTask(input) {
+            input.onStream?.({ thoughtDelta: "Analyzing file..." });
+            await new Promise((r) => setTimeout(r, 60));
+            input.onStream?.({ textDelta: "Let me check " });
+            await new Promise((r) => setTimeout(r, 60));
+            input.onStream?.({ textDelta: "the config.\n<tool_" });
+            await new Promise((r) => setTimeout(r, 60));
+            input.onStream?.({ textDelta: 'call>{"name":"read_f","arguments":{"p":"cfg.json"}}</tool_call>' });
+            return {
+              ok: true,
+              text: 'Let me check the config.\n<tool_call>{"name":"read_f","arguments":{"p":"cfg.json"}}</tool_call>',
+              thoughts: "Analyzing file...",
+              usage: { prompt_tokens: 15, output_tokens: 14, thought_tokens: 4, total_tokens: 33 },
+              chat_url: "https://aistudio.google.com/prompts/live-sse-1",
+              nav_gen: 1,
+              slot_id: 0,
+            };
+          },
+        };
+      },
+    };
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmpSse, pool: customPool, registry, readJsonBody, port: 0 });
+    const key = rtr.store.ensureKey();
+    const srv = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv.listen(0, "127.0.0.1", res));
+    const p = srv.address().port;
+    try {
+      const t0 = Date.now();
+      const res = await fetch(`http://127.0.0.1:${p}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          model: "aistudio/neon",
+          stream: true,
+          stream_options: { include_usage: true },
+          tools: [{ type: "function", function: { name: "read_f", parameters: { type: "object" } } }],
+          messages: [{ role: "user", content: "check cfg.json" }],
+        }),
+      });
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let raw = "";
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        const chunkStr = dec.decode(value, { stream: true });
+        raw += chunkStr;
+        streamArrivalTimes.push({ ms: Date.now() - t0, len: chunkStr.length });
+      }
+      assert.ok(streamArrivalTimes[0].ms < 140, `expected first live chunk <140ms, got ${streamArrivalTimes[0].ms}ms`);
+      assert.ok(streamArrivalTimes.length >= 3, `expected progressive chunk arrivals, got ${streamArrivalTimes.length}`);
+      const events = raw
+        .split("\n")
+        .filter((l) => l.startsWith("data: ") && l !== "data: [DONE]")
+        .map((l) => JSON.parse(l.slice(6)));
+      const fullContent = events.map((c) => c.choices?.[0]?.delta?.content || "").join("");
+      assert.equal(fullContent, "Let me check the config.");
+      assert.ok(!fullContent.includes("<tool_call>"), "must NEVER leak <tool_call> into delta.content");
+      const tcArgs = events
+        .flatMap((c) => c.choices?.[0]?.delta?.tool_calls || [])
+        .map((t) => t.function?.arguments || "")
+        .join("");
+      assert.deepEqual(JSON.parse(tcArgs), { p: "cfg.json" });
+    } finally {
+      srv.close();
+      fs.rmSync(tmpSse, { recursive: true, force: true });
+    }
+  });
+
+  await test("HTTP: Multi-Conversation Concurrent Prefix Reuse on 1 single Google account + mid-convo system message", async () => {
+    const tmpMulti = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-multiconv-"));
+    const seenInputs = [];
+    const multiPool = {
+      get() {
+        return {
+          accountName: "main",
+          chat: {
+            hasLiveNavGen: (g) => g > 0,
+          },
+          async runTask(input) {
+            seenInputs.push(input);
+            const idx = seenInputs.length;
+            await new Promise((r) => setTimeout(r, 40));
+            return {
+              ok: true,
+              text: `ANS_${idx}`,
+              usage: { prompt_tokens: 10, output_tokens: 2, total_tokens: 12 },
+              chat_url: input.chat_url || `https://aistudio.google.com/prompts/conv_${idx}`,
+              nav_gen: idx,
+              slot_id: idx % 2,
+            };
+          },
+        };
+      },
+    };
+    const singleAccRegistry = {
+      list: () => ({ google: { accounts: [{ name: "main" }] }, chatgpt: { accounts: [{ name: "main" }] } }),
+    };
+    const rtr = oai.createOpenAIRouter({ userDataDir: tmpMulti, pool: multiPool, registry: singleAccRegistry, readJsonBody, port: 0 });
+    const key = rtr.store.ensureKey();
+    const srv = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv.listen(0, "127.0.0.1", res));
+    const p = srv.address().port;
+    const post = async (messages) => {
+      const res = await fetch(`http://127.0.0.1:${p}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "aistudio/neon", messages }),
+      });
+      return { status: res.status, reused: res.headers.get("x-aiws-reused"), json: await res.json() };
+    };
+    try {
+      const [botA1, botB1] = await Promise.all([
+        post([{ role: "system", content: "Bot A sys" }, { role: "user", content: "Bot A turn 1" }]),
+        post([{ role: "system", content: "Bot B sys" }, { role: "user", content: "Bot B turn 1" }]),
+      ]);
+      assert.equal(botA1.status, 200);
+      assert.equal(botB1.status, 200);
+
+      const [botA2, botB2] = await Promise.all([
+        post([
+          { role: "system", content: "Bot A sys" },
+          { role: "user", content: "Bot A turn 1" },
+          { role: "assistant", content: botA1.json.choices[0].message.content },
+          { role: "system", content: "Mid-conversation reminder injected by coding agent" },
+          { role: "user", content: "Bot A turn 2" },
+        ]),
+        post([
+          { role: "system", content: "Bot B sys" },
+          { role: "user", content: "Bot B turn 1" },
+          { role: "assistant", content: botB1.json.choices[0].message.content },
+          { role: "user", content: "Bot B turn 2" },
+        ]),
+      ]);
+      assert.equal(botA2.reused, "true", "Bot A Turn 2 must hit Prefix Reuse despite Bot B & mid-convo system message");
+      assert.equal(botB2.reused, "true", "Bot B Turn 2 must hit Prefix Reuse on the same 1 account");
+    } finally {
+      srv.close();
+      fs.rmSync(tmpMulti, { recursive: true, force: true });
     }
   });
 } finally {

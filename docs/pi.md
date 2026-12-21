@@ -54,7 +54,7 @@ pi --list-models ai-web-shell
 pi --provider ai-web-shell --model aistudio/neon --thinking low --no-session --no-tools -p 'Reply with exactly PONG.'
 ```
 
-Use Neon for coding, Helium for quick prompts or Carbon for deeper reasoning. To make Neon the default, select it in Pi or set `"defaultProvider": "ai-web-shell"` and `"defaultModel": "aistudio/neon"` in Pi's `settings.json`.
+Use Neon for coding, Helium for quick prompts or Carbon for deeper reasoning. Multiple Pi sessions can run in parallel on a single Google account (`ai-cli openai concurrency 4` by default, up to `8`) with real-time token streaming and per-session conversation reuse. To make Neon the default, select it in Pi or set `"defaultProvider": "ai-web-shell"` and `"defaultModel": "aistudio/neon"` in Pi's `settings.json`.
 
 - If Pi cannot find the models, restart Pi and check the location of `models.json` and the presence of `%APPDATA%\ai-web-shell\openai.key`. Avoid printing the key while troubleshooting.
 - If Pi lists the models but cannot connect, run `ai-cli openai start` again. To start AI Web Shell with Windows, run `ai-cli openai autostart on`.

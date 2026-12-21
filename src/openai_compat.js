@@ -5,13 +5,16 @@
  * native system instructions, 15 live chat models). Also supports gemini/* and chatgpt/*
  * explicitly or via opt-in fallback (x-ai-fallback header or openai.json fallback).
  *
- * Key features for Coding Agents (Cline, Roo Code, OpenCode, Continue, Cursor, Aider):
- *  - Persistent API key in <userData>/openai.key + enable/disable toggle in openai.json
- *  - Spec-compliant JSON & SSE streaming (with 10s keep-alive comments + include_usage)
- *  - Prompt-based Tool-Call Shim (tools / tool_choice -> tool_calls + role: "tool")
- *  - Structured Output (response_format: json_object / json_schema) & stop sequences
- *  - Hybrid Smart Prefix Reuse (reuses open AI Studio chat via -c when history extends cleanly)
- *  - Multi-account Google pool with automatic 15-min cooldown & rotation on QUOTA_EXHAUSTED
+ * Architecture (v2 — True Real-Time SSE + Parallel Multi-Session on 1 Account):
+ *  - Real-time Token SSE: streams `reasoning_content` and `content` tokens live as AI Studio's
+ *    GenerateContent RPC produces each JSPB chunk (no more waiting for full completion before streaming).
+ *  - Smart Streaming Tool-Call & Stop Filter: streams prose live right up to `<tool_call>` tags
+ *    or `stop` sequences without ever leaking raw `<tool_call>` XML into `delta.content`.
+ *  - Parallel Multi-Slot & Multi-Conversation LRU Prefix Cache: up to 20 concurrent conversations
+ *    cached per account (paired with AIStudioChat's parallel BrowserWindow slot pool), so multiple
+ *    Pi / OpenCode / Hermes / IDE agents run concurrently on 1 Google account without waiting for
+ *    each other or evicting each other's warm chat tab.
+ *  - Instant Abort Propagation: client TCP disconnect aborts the upstream slot XHR/Stop button immediately.
  */
 
 const fs = require("node:fs");
@@ -23,7 +26,10 @@ const { normalizeModel, isChatModel } = require("./providers/aistudio_chat_manag
 
 const COOLDOWN_MS = 15 * 60 * 1000;
 const PREFIX_TTL_MS = 30 * 60 * 1000;
-const KEEPALIVE_MS = 10 * 1000;
+const MAX_PREFIX_CONVS_PER_ACCOUNT = 20;
+const KEEPALIVE_MS = 8 * 1000;
+const SSE_INITIAL_FLUSH_MS = 2200;
+const DEFAULT_MAX_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.AI_AISTUDIO_MAX_SLOTS || 4)));
 
 const AISTUDIO_ALIASES = new Set([
   "neon",
@@ -88,11 +94,22 @@ function createOpenAIConfigStore(userDataDir) {
 
   function getConfig() {
     if (cachedConfig) return { ...cachedConfig };
-    const def = { enabled: true, autostart: false, fallback: "" };
+    const def = {
+      enabled: true,
+      autostart: false,
+      fallback: "",
+      max_concurrency_per_account: DEFAULT_MAX_CONCURRENCY,
+    };
     try {
       if (fs.existsSync(configPath)) {
         const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
-        cachedConfig = { ...def, ...parsed, enabled: parsed.enabled !== false };
+        const mc = Number(parsed.max_concurrency_per_account);
+        cachedConfig = {
+          ...def,
+          ...parsed,
+          enabled: parsed.enabled !== false,
+          max_concurrency_per_account: Number.isFinite(mc) && mc >= 1 ? Math.min(8, Math.floor(mc)) : def.max_concurrency_per_account,
+        };
         return { ...cachedConfig };
       }
     } catch {}
@@ -106,6 +123,10 @@ function createOpenAIConfigStore(userDataDir) {
     if (typeof patch.enabled === "boolean") next.enabled = patch.enabled;
     if (typeof patch.autostart === "boolean") next.autostart = patch.autostart;
     if (typeof patch.fallback === "string") next.fallback = patch.fallback.trim();
+    if (patch.max_concurrency_per_account !== undefined) {
+      const mc = Number(patch.max_concurrency_per_account);
+      if (Number.isFinite(mc) && mc >= 1) next.max_concurrency_per_account = Math.min(8, Math.floor(mc));
+    }
     fs.writeFileSync(configPath, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 0o600 });
     cachedConfig = next;
     return { ...next };
@@ -120,12 +141,17 @@ function sha256(s) {
   return crypto.createHash("sha256").update(String(s || "")).digest("hex").slice(0, 24);
 }
 
+function canonicalTextForHash(s) {
+  return String(s || "").replace(/\r\n/g, "\n").trim();
+}
+
 function openaiBaseHeaders(extra = {}) {
   return {
     "x-request-id": `req_${crypto.randomBytes(12).toString("hex")}`,
     "openai-version": "2020-10-01",
     "Access-Control-Allow-Origin": "*",
-    "Access-Control-Expose-Headers": "x-request-id, x-aiws-provider, x-aiws-account, x-aiws-reused, retry-after",
+    "Access-Control-Expose-Headers":
+      "x-request-id, x-aiws-provider, x-aiws-account, x-aiws-reused, x-aiws-slot, retry-after",
     ...extra,
   };
 }
@@ -166,12 +192,6 @@ function sendOpenAIJson(res, status, payload, extraHeaders = {}) {
 
 /**
  * Parse OpenAI model string: `[<account>@][<provider>/]<model>[:<effort>]`
- * Examples:
- *   "aistudio/helium"             -> { account: "", provider: "aistudio", model: "helium", effort: "" }
- *   "work@aistudio/hydrogen:high" -> { account: "work", provider: "aistudio", model: "hydrogen", effort: "high" }
- *   "gemini-helium"               -> { account: "", provider: "aistudio", model: "gemini-helium", effort: "" }
- *   "gemini/carbon:high"          -> { account: "", provider: "gemini", model: "carbon", effort: "high" }
- *   "chatgpt/gpt-6.2:medium"      -> { account: "", provider: "chatgpt", model: "gpt-6.2", effort: "medium" }
  */
 function parseModelSpec(rawModel, bodyEffort = "", headerAccount = "") {
   let s = String(rawModel || "").trim();
@@ -280,17 +300,29 @@ function normalizeMessageContent(content, tempFiles) {
   return { text: textParts.join("\n"), fileHashes };
 }
 
+function sortJsonKeysDeep(val) {
+  if (Array.isArray(val)) return val.map(sortJsonKeysDeep);
+  if (val && typeof val === "object") {
+    const out = {};
+    for (const k of Object.keys(val).sort()) out[k] = sortJsonKeysDeep(val[k]);
+    return out;
+  }
+  return val;
+}
+
 function canonicalizeToolCalls(tcs) {
   if (!Array.isArray(tcs) || !tcs.length) return null;
   return tcs.map((tc) => {
-    const fn = tc?.function || {};
-    let args = fn.arguments ?? "";
+    const fn = tc?.function || tc?.custom || {};
+    let args = fn.arguments ?? fn.input ?? "";
     if (typeof args === "string") {
       try {
-        args = JSON.stringify(JSON.parse(args));
-      } catch {}
+        args = JSON.stringify(sortJsonKeysDeep(JSON.parse(args)));
+      } catch {
+        args = args.trim();
+      }
     } else {
-      args = JSON.stringify(args);
+      args = JSON.stringify(sortJsonKeysDeep(args));
     }
     return { name: String(fn.name || ""), arguments: args };
   });
@@ -303,15 +335,37 @@ function normalizeMessages(messages) {
   const systemParts = [];
   const turns = [];
   const tempFiles = [];
+  let sawConversationTurn = false;
 
   for (const msg of messages) {
     if (!msg || typeof msg !== "object") continue;
     const role = String(msg.role || "user").toLowerCase();
     if (role === "system" || role === "developer") {
       const { text } = normalizeMessageContent(msg.content, tempFiles);
-      if (text.trim()) systemParts.push(text.trim());
+      if (!text.trim()) continue;
+      if (!sawConversationTurn) {
+        // Leading system/developer instructions stay in native AI Studio System Instructions
+        systemParts.push(text.trim());
+      } else {
+        // Mid-conversation system updates (injected by Pi / Cline / Roo Code / OpenCode) stay
+        // in chronological turn order so they don't mutate systemHash and break Prefix Reuse!
+        const sysTurnText = `[System Instruction Update]\n${text.trim()}`;
+        const turn = {
+          role: "user",
+          text: sysTurnText,
+          name: "",
+          tool_call_id: "",
+          tool_calls: null,
+          files: [],
+          fileHashes: [],
+        };
+        turn.hash = sha256(JSON.stringify({ r: "sys_update", t: canonicalTextForHash(sysTurnText) }));
+        turns.push(turn);
+      }
       continue;
     }
+
+    sawConversationTurn = true;
     const { text, fileHashes } = normalizeMessageContent(msg.content, tempFiles);
     const turnFiles = fileHashes.length ? tempFiles.slice(tempFiles.length - fileHashes.length) : [];
     const turn = {
@@ -326,8 +380,7 @@ function normalizeMessages(messages) {
     turn.hash = sha256(
       JSON.stringify({
         r: turn.role,
-        t: turn.text,
-        n: turn.name,
+        t: canonicalTextForHash(turn.text),
         id: turn.tool_call_id,
         tc: canonicalizeToolCalls(turn.tool_calls),
         f: turn.fileHashes,
@@ -350,12 +403,21 @@ function buildToolSystemPrompt(tools, parallelToolCalls) {
   if (!Array.isArray(tools) || tools.length === 0) return "";
 
   const defs = tools
-    .filter((t) => t && t.type === "function" && t.function && t.function.name)
-    .map((t) => ({
-      name: t.function.name,
-      description: t.function.description || "",
-      parameters: t.function.parameters || { type: "object", properties: {} },
-    }));
+    .filter((t) => t && ((t.type === "function" && t.function?.name) || (t.type === "custom" && t.custom?.name)))
+    .map((t) => {
+      if (t.type === "custom" && t.custom) {
+        return {
+          name: t.custom.name,
+          description: t.custom.description || "",
+          parameters: { type: "object", properties: { input: { type: "string" } }, required: ["input"] },
+        };
+      }
+      return {
+        name: t.function.name,
+        description: t.function.description || "",
+        parameters: t.function.parameters || { type: "object", properties: {} },
+      };
+    });
   if (!defs.length) return "";
 
   const parallelRule =
@@ -415,8 +477,8 @@ function formatSingleTurn(turn) {
   if (turn.role === "assistant" && turn.tool_calls && turn.tool_calls.length) {
     const calls = turn.tool_calls
       .map((tc) => {
-        const fn = tc.function || {};
-        let args = fn.arguments;
+        const fn = tc.function || tc.custom || {};
+        let args = fn.arguments ?? fn.input;
         if (typeof args === "string") {
           try {
             args = JSON.parse(args);
@@ -438,7 +500,6 @@ function formatTurnsForPrompt(turns, isDelta = false) {
     if (turns.length === 1 && turns[0].role === "user") return turns[0].text;
     return turns.map((t) => formatSingleTurn(t)).join("\n\n");
   }
-  // Full multi-turn history formatted cleanly
   return turns
     .map((t) => {
       const label = t.role === "assistant" ? "Assistant" : t.role === "tool" ? "Tool" : "User";
@@ -447,12 +508,14 @@ function formatTurnsForPrompt(turns, isDelta = false) {
     .join("\n\n");
 }
 
-/** Find end index (exclusive) of the balanced JSON object starting at `openBraceIdx` (respects strings & escapes). */
-function findBalancedJsonEnd(str, openBraceIdx) {
+/** Find end index (exclusive) of balanced JSON `{...}` or `[...]` starting at `openIdx` (respects strings & escapes). */
+function findBalancedJsonEnd(str, openIdx) {
+  const openCh = str[openIdx];
+  const closeCh = openCh === "[" ? "]" : "}";
   let depth = 0;
   let inStr = false;
   let esc = false;
-  for (let i = openBraceIdx; i < str.length; i++) {
+  for (let i = openIdx; i < str.length; i++) {
     const ch = str[i];
     if (inStr) {
       if (esc) esc = false;
@@ -460,8 +523,8 @@ function findBalancedJsonEnd(str, openBraceIdx) {
       else if (ch === '"') inStr = false;
     } else {
       if (ch === '"') inStr = true;
-      else if (ch === "{") depth++;
-      else if (ch === "}") {
+      else if (ch === openCh) depth++;
+      else if (ch === closeCh) {
         depth--;
         if (depth === 0) return i + 1;
       }
@@ -471,7 +534,7 @@ function findBalancedJsonEnd(str, openBraceIdx) {
 }
 
 /**
- * Parse `<tool_call>{...}</tool_call>` blocks from model output.
+ * Parse `<tool_call>{...}</tool_call>` (or `<tool_call>[...]</tool_call>`) blocks from model output.
  * Resilient to literal `</tool_call>` inside JSON string values, markdown fences, and unclosed tags.
  */
 function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) {
@@ -481,7 +544,9 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
   }
 
   const allowedNames = new Set(
-    tools.filter((t) => t?.type === "function" && t.function?.name).map((t) => t.function.name)
+    tools
+      .map((t) => (t?.type === "function" ? t.function?.name : t?.type === "custom" ? t.custom?.name : ""))
+      .filter(Boolean)
   );
   const calls = [];
   const ranges = [];
@@ -495,7 +560,6 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
     if (start < 0) break;
     const bodyStart = start + openTag.length;
 
-    // Skip whitespace and optional opening ```json fence
     let scan = bodyStart;
     while (scan < text.length && /\s/.test(text[scan])) scan++;
     if (text.slice(scan, scan + 3) === "```") {
@@ -504,16 +568,16 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
       while (scan < text.length && /\s/.test(text[scan])) scan++;
     }
 
-    let parsed = null;
+    let parsedItems = null;
     let blockEnd = -1;
 
-    if (text[scan] === "{") {
+    if (text[scan] === "{" || text[scan] === "[") {
       const jsonEnd = findBalancedJsonEnd(text, scan);
       if (jsonEnd > scan) {
         try {
-          parsed = JSON.parse(text.slice(scan, jsonEnd));
+          const val = JSON.parse(text.slice(scan, jsonEnd));
+          parsedItems = Array.isArray(val) ? val : [val];
         } catch {}
-        // Advance past optional closing ``` fence and </tool_call>
         let after = jsonEnd;
         while (after < text.length && /\s/.test(text[after])) after++;
         if (text.slice(after, after + 3) === "```") {
@@ -523,34 +587,39 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
         if (text.startsWith(closeTag, after)) {
           blockEnd = after + closeTag.length;
         } else {
-          // Unclosed <tool_call>: stop right after the JSON object (never swallow trailing prose)
           blockEnd = after;
         }
       }
     }
 
     if (blockEnd < 0) {
-      // Fallback for malformed content: skip past matching closeTag or just past openTag
       const closeIdx = text.indexOf(closeTag, bodyStart);
       pos = closeIdx >= 0 ? closeIdx + closeTag.length : bodyStart;
       continue;
     }
 
-    if (parsed && typeof parsed === "object" && typeof parsed.name === "string" && parsed.name.trim()) {
-      const fnName = parsed.name.trim();
-      if (!allowedNames.size || allowedNames.has(fnName)) {
-        const rawArgs = parsed.arguments ?? parsed.parameters ?? {};
-        const argsStr = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
-        calls.push({
-          id: `call_${crypto.randomBytes(12).toString("hex")}`,
-          type: "function",
-          function: {
-            name: fnName,
-            arguments: argsStr,
-          },
-        });
-        ranges.push([start, blockEnd]);
+    let matchedInBlock = false;
+    for (const parsed of parsedItems || []) {
+      const rawName = parsed && typeof parsed === "object" ? parsed.name || parsed.tool || parsed.function : "";
+      if (typeof rawName === "string" && rawName.trim()) {
+        const fnName = rawName.trim();
+        if (!allowedNames.size || allowedNames.has(fnName)) {
+          const rawArgs = parsed.arguments ?? parsed.parameters ?? parsed.args ?? {};
+          const argsStr = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
+          calls.push({
+            id: `call_${crypto.randomBytes(12).toString("hex")}`,
+            type: "function",
+            function: {
+              name: fnName,
+              arguments: argsStr,
+            },
+          });
+          matchedInBlock = true;
+        }
       }
+    }
+    if (matchedInBlock) {
+      ranges.push([start, blockEnd]);
     }
     pos = blockEnd;
   }
@@ -560,7 +629,6 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
   const finalCalls = parallelToolCalls === false ? calls.slice(0, 1) : calls;
   const finalRanges = parallelToolCalls === false ? ranges.slice(0, 1) : ranges;
 
-  // Reconstruct remaining prose outside the matched <tool_call> blocks
   let rem = "";
   let cur = 0;
   for (const [s, e] of finalRanges) {
@@ -603,7 +671,6 @@ function mapUsage(rawUsage) {
   const prompt = Math.max(0, Number(u.prompt_tokens || 0));
   const output = Math.max(0, Number(u.output_tokens || u.completion_tokens || 0));
   const thoughts = Math.max(0, Number(u.thought_tokens || 0));
-  // OpenAI spec: completion_tokens includes reasoning_tokens so prompt_tokens + completion_tokens === total_tokens
   const completion = output + thoughts;
   const total = Math.max(prompt + completion, Number(u.total_tokens || 0));
   return {
@@ -615,17 +682,78 @@ function mapUsage(rawUsage) {
   };
 }
 
-// ------------------------------------------------------------------ SSE Writer
+// ------------------------------------------------------------------ Live Streaming SSE Controller
 
 function writeSseChunk(res, obj) {
   if (res.writableEnded || res.destroyed) return;
   res.write(`data: ${JSON.stringify(obj)}\n\n`);
 }
 
-function streamOpenAIResult(res, { id, created, model, content, thoughts, tool_calls, finish_reason, usage, includeUsage }) {
+function writeSseError(res, errObj) {
   if (res.writableEnded || res.destroyed) return;
+  // `event: error` + `{ error: ... }` satisfies OpenAI JS/Python SDKs (`sse.event === 'error'` & `data.error`),
+  // Vercel AI SDK, Pi, OpenCode, and Hermes simultaneously.
+  res.write(`event: error\ndata: ${JSON.stringify({ error: errObj })}\n\n`);
+}
 
-  const base = {
+/**
+ * Compute how many trailing chars of `str` must be held back during live streaming so we never:
+ *  - leak `<tool_call>` or an opening ```xml / ```json fence right before `<tool_call>`
+ *  - leak trailing whitespace before `<tool_call>` (preserving exact match with trimmed `parseToolCalls.content`)
+ *  - cross a partial `stop` sequence boundary
+ */
+function computeSafeFlushEnd(str, { hasActiveTools, stops, maxStopLen, isJsonFormat }) {
+  let limit = str.length;
+
+  // Hold back partial stop sequence window
+  if (maxStopLen > 1) {
+    limit = Math.min(limit, Math.max(0, str.length - (maxStopLen - 1)));
+  }
+
+  if (isJsonFormat) {
+    // Hold back potential closing ``` fence + trailing whitespace
+    const fenceTail = /\s*`{1,3}\s*$/.exec(str);
+    if (fenceTail) limit = Math.min(limit, fenceTail.index);
+  }
+
+  if (hasActiveTools) {
+    // Hold back trailing whitespace + optional partial ```xml/json fence + optional partial `<tool_call>` prefix
+    const tailMatch = /\s*(?:`{1,3}(?:xml|json)?\s*)?(?:<(?:t(?:o(?:o(?:l(?:_(?:c(?:a(?:l(?:l)?)?)?)?)?)?)?)?)?)?$/.exec(
+      str.slice(0, limit)
+    );
+    if (tailMatch && tailMatch[0].length > 0) {
+      limit = Math.min(limit, tailMatch.index);
+    }
+  }
+
+  return Math.max(0, limit);
+}
+
+/**
+ * Real-time SSE output controller that streams `reasoning_content` and safe `content` deltas
+ * immediately as AI Studio generates them, while holding back `<tool_call>` blocks and `stop`
+ * sequences so `emittedContent` is guaranteed to remain an exact prefix of `finalContent`.
+ */
+function createStreamingOutputController({
+  res,
+  id,
+  created,
+  model,
+  includeUsage,
+  tools = [],
+  toolChoice = "auto",
+  parallelToolCalls = true,
+  responseFormat = null,
+  stop = null,
+  ensureSseStarted,
+}) {
+  const hasActiveTools = Boolean(tools.length && toolChoice !== "none");
+  const isJsonFormat = Boolean(responseFormat && ["json_object", "json_schema"].includes(responseFormat.type));
+  const stops = !stop ? [] : (Array.isArray(stop) ? stop : [stop]).filter(Boolean).map(String);
+  const maxStopLen = stops.reduce((m, s) => Math.max(m, s.length), 0);
+  const rawFastPath = !hasActiveTools && stops.length === 0 && !isJsonFormat;
+
+  const baseChunk = {
     id,
     object: "chat.completion.chunk",
     created,
@@ -634,112 +762,244 @@ function streamOpenAIResult(res, { id, created, model, content, thoughts, tool_c
     ...(includeUsage ? { usage: null } : {}),
   };
 
-  // 1. Opening role delta (content: null when only tool_calls are emitted, matching official OpenAI)
-  const hasToolsOnly = Boolean(tool_calls && tool_calls.length && !content);
-  writeSseChunk(res, {
-    ...base,
-    choices: [{ index: 0, delta: { role: "assistant", content: hasToolsOnly ? null : "" }, logprobs: null, finish_reason: null }],
-  });
+  let roleSent = false;
+  let streamedThoughtsLen = 0;
+  let rawTextAccum = "";
+  let emittedContent = "";
+  let jsonStartOffset = 0;
+  let jsonPrefixResolved = !isJsonFormat;
+  let hitToolTag = false;
+  let hitStopSeq = false;
 
-  // 2. Optional reasoning_content delta (supported natively by OpenCode / Vercel AI SDK / Hermes)
-  if (thoughts) {
-    const step = 128;
-    for (let i = 0; i < thoughts.length; i += step) {
-      writeSseChunk(res, {
-        ...base,
-        choices: [{ index: 0, delta: { reasoning_content: thoughts.slice(i, i + step) }, logprobs: null, finish_reason: null }],
-      });
-    }
-  }
-
-  // 3. Content deltas (chunked cleanly for streaming UIs)
-  if (content) {
-    const step = 64;
-    for (let i = 0; i < content.length; i += step) {
-      writeSseChunk(res, {
-        ...base,
-        choices: [{ index: 0, delta: { content: content.slice(i, i + step) }, logprobs: null, finish_reason: null }],
-      });
-    }
-  }
-
-  // 4. Tool calls deltas (OpenAI streaming spec: id+name first, then arguments)
-  if (tool_calls && tool_calls.length) {
-    tool_calls.forEach((tc, idx) => {
-      writeSseChunk(res, {
-        ...base,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: [
-                {
-                  index: idx,
-                  id: tc.id,
-                  type: "function",
-                  function: { name: tc.function.name, arguments: "" },
-                },
-              ],
-            },
-            logprobs: null,
-            finish_reason: null,
-          },
-        ],
-      });
-      writeSseChunk(res, {
-        ...base,
-        choices: [
-          {
-            index: 0,
-            delta: {
-              tool_calls: [
-                {
-                  index: idx,
-                  function: { arguments: tc.function.arguments },
-                },
-              ],
-            },
-            logprobs: null,
-            finish_reason: null,
-          },
-        ],
-      });
-    });
-  }
-
-  // 5. Final finish_reason chunk
-  writeSseChunk(res, {
-    ...base,
-    choices: [{ index: 0, delta: {}, logprobs: null, finish_reason }],
-  });
-
-  // 6. Optional usage-only chunk (stream_options.include_usage)
-  if (includeUsage && usage) {
+  function ensureRoleChunk(forceToolsOnly = null) {
+    ensureSseStarted();
+    if (roleSent || res.writableEnded || res.destroyed) return;
+    roleSent = true;
+    // When tools are active (or finalized as tool-only), content: null avoids creating empty text blocks in strict SDKs
+    const useNullContent = forceToolsOnly !== null ? forceToolsOnly : hasActiveTools;
     writeSseChunk(res, {
-      id,
-      object: "chat.completion.chunk",
-      created,
-      model,
-      system_fingerprint: "fp_aiws",
-      choices: [],
-      usage,
+      ...baseChunk,
+      choices: [
+        {
+          index: 0,
+          delta: { role: "assistant", content: useNullContent ? null : "" },
+          logprobs: null,
+          finish_reason: null,
+        },
+      ],
     });
   }
 
-  res.write("data: [DONE]\n\n");
-  res.end();
+  function emitReasoningSlice(slice) {
+    if (!slice || res.writableEnded || res.destroyed) return;
+    ensureRoleChunk();
+    const step = 256;
+    for (let i = 0; i < slice.length; i += step) {
+      writeSseChunk(res, {
+        ...baseChunk,
+        choices: [{ index: 0, delta: { reasoning_content: slice.slice(i, i + step) }, logprobs: null, finish_reason: null }],
+      });
+    }
+  }
+
+  function emitContentSlice(slice) {
+    if (!slice || res.writableEnded || res.destroyed) return;
+    ensureRoleChunk();
+    emittedContent += slice;
+    const step = 256;
+    for (let i = 0; i < slice.length; i += step) {
+      writeSseChunk(res, {
+        ...baseChunk,
+        choices: [{ index: 0, delta: { content: slice.slice(i, i + step) }, logprobs: null, finish_reason: null }],
+      });
+    }
+  }
+
+  function onUpstreamDelta({ thoughtDelta = "", textDelta = "" } = {}) {
+    if (res.writableEnded || res.destroyed) return;
+
+    if (thoughtDelta) {
+      streamedThoughtsLen += thoughtDelta.length;
+      emitReasoningSlice(thoughtDelta);
+    }
+
+    if (!textDelta) return;
+
+    if (rawFastPath) {
+      rawTextAccum += textDelta;
+      emitContentSlice(textDelta);
+      return;
+    }
+
+    rawTextAccum += textDelta;
+    if (hitToolTag || hitStopSeq) return;
+
+    let working = rawTextAccum;
+
+    // 1. Check stop sequences
+    if (stops.length) {
+      let earliest = -1;
+      for (const s of stops) {
+        const idx = working.indexOf(s);
+        if (idx >= 0 && (earliest < 0 || idx < earliest)) earliest = idx;
+      }
+      if (earliest >= 0) {
+        hitStopSeq = true;
+        working = working.slice(0, earliest);
+      }
+    }
+
+    // 2. Strip leading ```json fence once enough initial chars arrive
+    if (!jsonPrefixResolved) {
+      const trimmedLead = working.trimStart();
+      if (!trimmedLead) return;
+      if (trimmedLead.startsWith("`")) {
+        const fenceMatch = /^\s*```(?:json)?\s*\n?/i.exec(working);
+        if (!fenceMatch && working.length < 20 && !hitStopSeq) return;
+        jsonStartOffset = fenceMatch ? fenceMatch[0].length : working.length - trimmedLead.length;
+      } else {
+        jsonStartOffset = working.length - trimmedLead.length;
+      }
+      jsonPrefixResolved = true;
+    }
+
+    const effective = working.slice(jsonStartOffset);
+
+    // 3. Check if <tool_call> tag has started
+    if (hasActiveTools) {
+      const tagIdx = effective.indexOf("<tool_call>");
+      if (tagIdx >= 0) {
+        hitToolTag = true;
+        // Strip optional ```xml / ```json fence + trailing whitespace immediately preceding <tool_call>
+        const beforeTag = effective.slice(0, tagIdx).replace(/\s*(?:```(?:xml|json)?\s*)?$/i, "");
+        if (beforeTag.trim().length > 0 && beforeTag.length > emittedContent.length && beforeTag.startsWith(emittedContent)) {
+          emitContentSlice(beforeTag.slice(emittedContent.length));
+        }
+        return;
+      }
+      // If nothing emitted yet and effective is only whitespace, wait to see if <tool_call> follows
+      if (!emittedContent && !effective.trim()) return;
+    }
+
+    // 4. Flush safe prefix immediately in real time
+    const safeEnd = hitStopSeq
+      ? effective.length
+      : computeSafeFlushEnd(effective, { hasActiveTools, stops, maxStopLen, isJsonFormat });
+
+    if (safeEnd > emittedContent.length) {
+      const candidate = effective.slice(0, safeEnd);
+      if (candidate.startsWith(emittedContent)) {
+        emitContentSlice(candidate.slice(emittedContent.length));
+      }
+    }
+  }
+
+  function finalize({ finalContent, thoughts, toolCalls, finishReason, usage }) {
+    if (res.writableEnded || res.destroyed) return;
+    const hasToolsOnly = Boolean(toolCalls && toolCalls.length && !finalContent && !emittedContent);
+    ensureRoleChunk(hasToolsOnly);
+
+    // Emit any remaining thoughts (e.g. non-streaming provider or mock)
+    if (thoughts && thoughts.length > streamedThoughtsLen) {
+      emitReasoningSlice(thoughts.slice(streamedThoughtsLen));
+    }
+
+    // Emit any remaining held-back content tail
+    if (finalContent) {
+      if (!emittedContent) {
+        emitContentSlice(finalContent);
+      } else if (finalContent.length > emittedContent.length && finalContent.startsWith(emittedContent)) {
+        emitContentSlice(finalContent.slice(emittedContent.length));
+      }
+    }
+
+    // Emit tool_calls deltas (OpenAI streaming spec: id+name first, then arguments)
+    if (toolCalls && toolCalls.length) {
+      toolCalls.forEach((tc, idx) => {
+        writeSseChunk(res, {
+          ...baseChunk,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: idx,
+                    id: tc.id,
+                    type: "function",
+                    function: { name: tc.function.name, arguments: "" },
+                  },
+                ],
+              },
+              logprobs: null,
+              finish_reason: null,
+            },
+          ],
+        });
+        writeSseChunk(res, {
+          ...baseChunk,
+          choices: [
+            {
+              index: 0,
+              delta: {
+                tool_calls: [
+                  {
+                    index: idx,
+                    function: { arguments: tc.function.arguments },
+                  },
+                ],
+              },
+              logprobs: null,
+              finish_reason: null,
+            },
+          ],
+        });
+      });
+    }
+
+    // Final finish_reason chunk
+    writeSseChunk(res, {
+      ...baseChunk,
+      choices: [{ index: 0, delta: {}, logprobs: null, finish_reason: finishReason }],
+    });
+
+    // Optional usage-only chunk
+    if (includeUsage && usage) {
+      writeSseChunk(res, {
+        id,
+        object: "chat.completion.chunk",
+        created,
+        model,
+        system_fingerprint: "fp_aiws",
+        choices: [],
+        usage,
+      });
+    }
+
+    res.write("data: [DONE]\n\n");
+    res.end();
+  }
+
+  return {
+    ensureRoleChunk,
+    onUpstreamDelta,
+    finalize,
+    hasEmittedAnything: () => roleSent,
+    getEmittedContent: () => emittedContent,
+  };
 }
 
 // ------------------------------------------------------------------ Main Router Factory
 
 function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, onConfigChanged = () => {} }) {
   const store = createOpenAIConfigStore(userDataDir);
-  // Ensure key file exists on boot so user can immediately copy it from Tray or CLI
   store.ensureKey();
 
   const cooldownUntil = new Map(); // accountName -> epochMs
-  const inFlight = new Map(); // accountName -> count
-  const prefixCache = new Map(); // accountName -> { chatUrl, modelId, effort, systemHash, turnHashes: string[], updatedAt }
+  const inFlight = new Map(); // accountName -> active request count
+  // Multi-conversation LRU prefix cache per account:
+  // accountName -> Map<convKey, { convKey, chatUrl, navGen, slotId, modelId, effort, systemHash, turnHashes, updatedAt }>
+  const prefixCache = new Map();
 
   function isCoolingDown(accountName) {
     const until = cooldownUntil.get(accountName) || 0;
@@ -763,6 +1023,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       const mgr = pool.peek ? pool.peek("aistudio", accountName) : pool.get("aistudio", accountName);
       const chat = mgr && (mgr._chat || mgr.chat);
       if (!chat) return false;
+      if (typeof chat.hasLiveNavGen === "function") {
+        return chat.hasLiveNavGen(navGen);
+      }
       if (typeof chat._navGen === "number") {
         if (chat._navGen !== navGen) return false;
         if (chat.chatWindow && typeof chat.chatWindow.isDestroyed === "function" && chat.chatWindow.isDestroyed()) return false;
@@ -774,49 +1037,118 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     }
   }
 
-  function findPrefixMatch(accountName, modelId, effort, systemHash, turns) {
-    const entry = prefixCache.get(accountName);
-    if (!entry) return null;
-    if (!entry.chatUrl && !hasLiveNavGen(accountName, entry.navGen)) return null;
-    if (Date.now() - entry.updatedAt > PREFIX_TTL_MS) {
-      prefixCache.delete(accountName);
-      return null;
+  function getAccountPrefixMap(accountName) {
+    let map = prefixCache.get(accountName);
+    if (!map) {
+      map = new Map();
+      prefixCache.set(accountName, map);
     }
-    if (entry.modelId !== modelId || entry.effort !== effort || entry.systemHash !== systemHash) {
-      return null;
-    }
-    const k = entry.turnHashes.length;
-    if (k === 0 || turns.length <= k) return null;
-    for (let i = 0; i < k; i++) {
-      if (turns[i].hash !== entry.turnHashes[i]) return null;
-    }
-    return { chatUrl: entry.chatUrl || "", navGen: entry.navGen || 0, deltaTurns: turns.slice(k) };
+    return map;
   }
 
-  function savePrefixEntry(accountName, { chatUrl = "", navGen = 0, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }) {
-    if (!chatUrl && !navGen) return;
+  /**
+   * Find the best (longest prefix) matching conversation among all active conversations cached on `accountName`.
+   */
+  function findPrefixMatch(accountName, modelId, effort, systemHash, turns) {
+    const map = prefixCache.get(accountName);
+    if (!map || map.size === 0) return null;
+    const now = Date.now();
+    let best = null;
+
+    for (const [convKey, entry] of [...map.entries()]) {
+      if (now - entry.updatedAt > PREFIX_TTL_MS) {
+        map.delete(convKey);
+        continue;
+      }
+      const isLive = hasLiveNavGen(accountName, entry.navGen);
+      if (!entry.chatUrl && !isLive) {
+        map.delete(convKey);
+        continue;
+      }
+      if (entry.modelId !== modelId || entry.effort !== effort || entry.systemHash !== systemHash) {
+        continue;
+      }
+      const k = entry.turnHashes.length;
+      if (k === 0 || turns.length <= k) continue;
+
+      let matches = true;
+      for (let i = 0; i < k; i++) {
+        if (turns[i].hash !== entry.turnHashes[i]) {
+          matches = false;
+          break;
+        }
+      }
+      if (!matches) continue;
+
+      if (
+        !best ||
+        k > best.matchedLen ||
+        (k === best.matchedLen && isLive && !best.isLive) ||
+        (k === best.matchedLen && isLive === best.isLive && entry.updatedAt > best.updatedAt)
+      ) {
+        best = {
+          convKey,
+          chatUrl: entry.chatUrl || "",
+          navGen: isLive ? entry.navGen || 0 : 0,
+          slotId: entry.slotId ?? null,
+          deltaTurns: turns.slice(k),
+          matchedLen: k,
+          isLive,
+          updatedAt: entry.updatedAt,
+        };
+      }
+    }
+
+    if (map.size === 0) prefixCache.delete(accountName);
+    return best;
+  }
+
+  function deletePrefixEntry(accountName, convKey) {
+    const map = prefixCache.get(accountName);
+    if (!map) return;
+    if (convKey) map.delete(convKey);
+    else map.clear();
+    if (map.size === 0) prefixCache.delete(accountName);
+  }
+
+  function savePrefixEntry(
+    accountName,
+    { convKey = "", chatUrl = "", navGen = 0, slotId = null, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }
+  ) {
+    if (!chatUrl && !navGen) return null;
+    const map = getAccountPrefixMap(accountName);
+    const key = convKey || `conv_${crypto.randomBytes(8).toString("hex")}`;
     const assistantTurnHash = sha256(
       JSON.stringify({
         r: "assistant",
-        t: assistantText || "",
-        n: "",
+        t: canonicalTextForHash(assistantText || ""),
         id: "",
         tc: canonicalizeToolCalls(assistantToolCalls),
         f: [],
       })
     );
-    prefixCache.set(accountName, {
+    // Refresh insertion order for LRU
+    if (map.has(key)) map.delete(key);
+    map.set(key, {
+      convKey: key,
       chatUrl: chatUrl || "",
       navGen: navGen || 0,
+      slotId,
       modelId,
       effort,
       systemHash,
       turnHashes: [...turns.map((t) => t.hash), assistantTurnHash],
       updatedAt: Date.now(),
     });
+    while (map.size > MAX_PREFIX_CONVS_PER_ACCOUNT) {
+      const oldestKey = map.keys().next().value;
+      if (oldestKey === undefined) break;
+      map.delete(oldestKey);
+    }
+    return key;
   }
 
-  function pickAccountOrder(requestedAccount, modelId, effort, systemHash, turns) {
+  function pickAccountOrder(requestedAccount, modelId, effort, systemHash, turns, maxConcurrency) {
     if (requestedAccount) return [requestedAccount];
     const all = getGoogleAccounts();
     if (!all.length) return ["main"];
@@ -824,9 +1156,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     const active = all.filter((a) => !isCoolingDown(a));
     if (!active.length) return [];
 
-    // 1. Prefer idle account with an exact prefix-reuse hit
+    // 1. Prefer an account with available parallel slot capacity that has a prefix-reuse hit
     const reuseWinner = active.find(
-      (a) => (inFlight.get(a) || 0) === 0 && findPrefixMatch(a, modelId, effort, systemHash, turns)
+      (a) => (inFlight.get(a) || 0) < maxConcurrency && findPrefixMatch(a, modelId, effort, systemHash, turns)
     );
     const rest = active
       .filter((a) => a !== reuseWinner)
@@ -845,17 +1177,16 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       items.push({ id, object: "model", created, owned_by });
     };
 
-    // Short aliases first (convenient for IDE pickers: helium=fast, neon=coding, carbon=flagship)
     for (const alias of ["aistudio/helium", "aistudio/neon", "aistudio/carbon"]) {
       push(alias, "aistudio");
     }
 
-    // Use already-cached live models (within 30-min TTL) — NEVER navigate chatWindow on /v1/models (keeps <5ms & preserves active chat)
     let liveModels = null;
     try {
       const mgr = pool.peek ? pool.peek("aistudio") : pool.get("aistudio");
-      if (mgr && mgr._chat && Array.isArray(mgr._chat._models) && mgr._chat._models.length && Date.now() - (mgr._chat._modelsAt || 0) < 30 * 60 * 1000) {
-        liveModels = mgr._chat._models.filter(isChatModel);
+      const chat = mgr && (mgr._chat || mgr.chat);
+      if (chat && Array.isArray(chat._models) && chat._models.length && (!chat._modelsAt || Date.now() - chat._modelsAt < 30 * 60 * 1000)) {
+        liveModels = chat._models.filter((m) => !m.methods || isChatModel(m));
       }
     } catch {}
 
@@ -871,12 +1202,15 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
   }
 
   function classifyErrorFromResult(r, fallbackMsg = "AI Studio returned empty response") {
-    const errMsg = (r && r.error) || fallbackMsg;
     const rawCode = String((r && r.error_code) || "");
+    const timedOut = Boolean(r?.timed_out || rawCode === "TIMEOUT" || rawCode === "AISTUDIO_RPC_TIMEOUT");
+    const defaultMsg = timedOut ? "AI Studio request timed out" : fallbackMsg;
+    const errMsg = (r && r.error) || defaultMsg;
     let code = rawCode || "UPSTREAM_ERROR";
-    if (r?.timed_out) code = "TIMEOUT";
+    if (timedOut || /timed out|timeout/i.test(code)) code = "TIMEOUT";
     else if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) code = "QUOTA_EXHAUSTED";
     else if (code === "AUTH_REQUIRED" || /AUTH_REQUIRED|sign-in|HTTP 401|HTTP 403/i.test(errMsg)) code = "AUTH_REQUIRED";
+    else if (code === "AISTUDIO_PERMISSION_DENIED" || /does not have permission/i.test(errMsg)) code = "PERMISSION_DENIED";
     return Object.assign(new Error(errMsg), { code });
   }
 
@@ -888,16 +1222,28 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     systemPrompt,
     fullPrompt,
     deltaPrompt,
+    reuseConvKey,
     reuseChatUrl,
     reuseNavGen,
     allFiles,
     deltaFiles,
     timeoutSec,
+    maxConcurrency,
     onLateChatUrl,
+    onStream,
+    signal,
   }) {
     if (provider === "aistudio") {
       const mgr = pool.get("aistudio", account);
       if (reuseChatUrl || reuseNavGen) {
+        let streamedInReuse = false;
+        const reuseStream =
+          typeof onStream === "function"
+            ? (d) => {
+                if (d.thoughtDelta || d.textDelta) streamedInReuse = true;
+                onStream(d);
+              }
+            : null;
         let r;
         try {
           r = await mgr.runTask({
@@ -910,19 +1256,24 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             files: deltaFiles,
             timeout_sec: timeoutSec,
             retries: 1,
+            max_slots: maxConcurrency,
             onLateChatUrl,
+            onStream: reuseStream,
+            signal,
           });
         } catch (err) {
-          prefixCache.delete(mgr.accountName);
-          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(String(err.code || err.message || ""))) throw err;
+          deletePrefixEntry(mgr.accountName, reuseConvKey);
+          if (streamedInReuse || signal?.aborted) throw err;
+          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(String(err.code || err.message || ""))) throw err;
           r = null;
         }
         if (r && r.ok !== false && r.text) return { ...r, reused: true, account: mgr.accountName };
         if (r && r.ok === false) {
-          prefixCache.delete(mgr.accountName);
+          deletePrefixEntry(mgr.accountName, reuseConvKey);
           const classified = classifyErrorFromResult(r);
-          // Do NOT retry on the same broken/exhausted/timed-out account
-          if (/QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(classified.code)) throw classified;
+          if (streamedInReuse || signal?.aborted || /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(classified.code)) {
+            throw classified;
+          }
         }
       }
       const r = await mgr.runTask({
@@ -933,12 +1284,14 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         files: allFiles,
         timeout_sec: timeoutSec,
         retries: 2,
+        max_slots: maxConcurrency,
         onLateChatUrl,
+        onStream,
+        signal,
       });
       return { ...r, reused: false, account: mgr.accountName };
     }
 
-    // Fallback or explicit gemini / chatgpt provider
     const mgr = pool.get(provider, account);
     const combinedPrompt = systemPrompt ? `[System Instructions]\n${systemPrompt}\n\n${fullPrompt}` : fullPrompt;
     const r = await mgr.runTask({
@@ -979,7 +1332,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     const spec = parseModelSpec(body.model, body.reasoning_effort || "", headerAccount);
     const isStream = Boolean(body.stream);
     const includeUsage = Boolean(body.stream_options && body.stream_options.include_usage);
-    // Support both modern `tools`/`tool_choice` and legacy `functions`/`function_call`
+
     let tools = Array.isArray(body.tools) ? body.tools : [];
     if (!tools.length && Array.isArray(body.functions) && body.functions.length) {
       tools = body.functions.map((fn) => ({ type: "function", function: fn }));
@@ -1019,12 +1372,14 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     const allFiles = turns.flatMap((t) => t.files || []);
 
     const cfg = store.getConfig();
+    const maxConcurrency = cfg.max_concurrency_per_account || DEFAULT_MAX_CONCURRENCY;
     const fallbackRaw = String(req.headers["x-ai-fallback"] || cfg.fallback || "");
     const fallbackChain = fallbackRaw
       .split(",")
       .map((x) => x.trim().toLowerCase())
       .filter((x) => ["gemini", "chatgpt", "aistudio"].includes(x) && x !== spec.provider);
 
+    const abortController = new AbortController();
     let clientAborted = false;
     let keepaliveTimer = null;
     let sseDelayTimer = null;
@@ -1038,15 +1393,22 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         keepaliveTimer = null;
       }
     };
-    // Use res.on('close') (NOT req.on('close')): in Node 18+/22 req emits 'close' as soon as body is read.
     res.on("close", () => {
-      if (!res.writableEnded) clientAborted = true;
+      if (!res.writableEnded) {
+        clientAborted = true;
+        abortController.abort();
+      }
       clearSseTimers();
     });
 
-    // Defer SSE header flush by 5s so fast upstream errors (401/429) return real HTTP status codes
-    // for OpenCode/Hermes SDK retry logic, while longer runs (>5s) emit : keepalive every 10s.
+    const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
+    const created = Math.floor(Date.now() / 1000);
+    const initialModelOut = body.model || `${spec.provider}/${spec.normalizedModel || spec.model}`;
+
     let sseStarted = false;
+    let pendingSseHeaders = {};
+    let streamCtrl = null;
+
     const startSse = (headers = {}) => {
       if (sseStarted || clientAborted || res.writableEnded) return;
       if (sseDelayTimer) {
@@ -1054,6 +1416,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         sseDelayTimer = null;
       }
       sseStarted = true;
+      try {
+        res.socket?.setNoDelay?.(true);
+      } catch {}
       res.writeHead(
         200,
         openaiBaseHeaders({
@@ -1061,9 +1426,11 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           "Cache-Control": "no-cache, no-transform",
           Connection: "keep-alive",
           "X-Accel-Buffering": "no",
+          ...pendingSseHeaders,
           ...headers,
         })
       );
+      res.flushHeaders?.();
       keepaliveTimer = setInterval(() => {
         if (clientAborted || res.writableEnded || res.destroyed) {
           clearSseTimers();
@@ -1072,23 +1439,45 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         res.write(": keepalive\n\n");
       }, KEEPALIVE_MS);
     };
+
+    if (isStream) {
+      streamCtrl = createStreamingOutputController({
+        res,
+        id,
+        created,
+        model: initialModelOut,
+        includeUsage,
+        tools,
+        toolChoice,
+        parallelToolCalls,
+        responseFormat,
+        stop,
+        ensureSseStarted: () => startSse(),
+      });
+    }
+
     const scheduleSse = (headers = {}) => {
+      pendingSseHeaders = { ...pendingSseHeaders, ...headers };
       if (!isStream || sseStarted || sseDelayTimer || clientAborted) return;
+      // Flush HTTP 200 + opening `role: "assistant"` JSON chunk after 2.2s if first token hasn't already flushed it,
+      // while allowing <2.2s upstream 429/401 errors to return real HTTP status codes for SDK retry loops.
       sseDelayTimer = setTimeout(() => {
         sseDelayTimer = null;
-        startSse(headers);
-        if (sseStarted && !clientAborted && !res.writableEnded) res.write(": keepalive\n\n");
-      }, 5000);
+        if (!clientAborted && !res.writableEnded) {
+          streamCtrl.ensureRoleChunk();
+        }
+      }, SSE_INITIAL_FLUSH_MS);
     };
 
-    // Pending late-save hook: if AI Studio finishes /prompts/<id> after the 1.2s sync wait, backfill chatUrl on prefixCache.
     let lateChatUrl = "";
     let savedPrefixAccount = "";
+    let savedPrefixConvKey = "";
     let savedNavGen = 0;
     const onLateChatUrl = (u) => {
       lateChatUrl = u;
-      if (savedPrefixAccount) {
-        const curEntry = prefixCache.get(savedPrefixAccount);
+      if (savedPrefixAccount && savedPrefixConvKey) {
+        const map = prefixCache.get(savedPrefixAccount);
+        const curEntry = map && map.get(savedPrefixConvKey);
         if (curEntry && (!savedNavGen || curEntry.navGen === savedNavGen)) {
           curEntry.chatUrl = u;
         }
@@ -1099,10 +1488,11 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       let result = null;
       let usedProvider = spec.provider;
       let usedAccount = spec.account || "main";
+      let matchedConvKey = "";
       let lastErr = null;
 
       if (spec.provider === "aistudio") {
-        const candidates = pickAccountOrder(spec.account, spec.normalizedModel, spec.effort, systemHash, turns);
+        const candidates = pickAccountOrder(spec.account, spec.normalizedModel, spec.effort, systemHash, turns, maxConcurrency);
         if (!candidates.length) {
           lastErr = Object.assign(new Error("All Google AI Studio accounts are in quota cooldown (15 min)"), {
             status: 429,
@@ -1125,6 +1515,21 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             const deltaPrompt = rawDelta && toolDirective ? `${rawDelta}\n\n${toolDirective}` : rawDelta;
             const deltaFiles = match ? match.deltaTurns.flatMap((t) => t.files || []) : [];
 
+            pendingSseHeaders = {
+              ...pendingSseHeaders,
+              "x-aiws-provider": "aistudio",
+              "x-aiws-account": acc,
+              "x-aiws-reused": match ? "true" : "false",
+            };
+
+            let tokensEmittedOnAcc = false;
+            const onStream = isStream
+              ? (delta) => {
+                  if (delta.thoughtDelta || delta.textDelta) tokensEmittedOnAcc = true;
+                  streamCtrl.onUpstreamDelta(delta);
+                }
+              : null;
+
             inFlight.set(acc, (inFlight.get(acc) || 0) + 1);
             try {
               const r = await executeOnProvider({
@@ -1135,28 +1540,34 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                 systemPrompt,
                 fullPrompt,
                 deltaPrompt,
+                reuseConvKey: match ? match.convKey : "",
                 reuseChatUrl: match ? match.chatUrl : "",
                 reuseNavGen: match ? match.navGen : 0,
                 allFiles,
                 deltaFiles,
                 timeoutSec,
+                maxConcurrency,
                 onLateChatUrl,
+                onStream,
+                signal: abortController.signal,
               });
               if (r && r.ok !== false && r.text) {
                 result = r;
                 usedProvider = "aistudio";
                 usedAccount = r.account || acc;
+                matchedConvKey = r.reused && match ? match.convKey : "";
                 break;
               }
               throw classifyErrorFromResult(r);
             } catch (err) {
               lastErr = err;
+              if (clientAborted) return;
               const code = String(err?.code || "");
               if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED/i.test(err?.message || "")) {
                 markCooldown(acc);
-                continue; // Try next Google account
+                if (!tokensEmittedOnAcc) continue;
               }
-              break; // Non-quota error: stop rotating accounts
+              break;
             } finally {
               inFlight.set(acc, Math.max(0, (inFlight.get(acc) || 1) - 1));
             }
@@ -1175,11 +1586,14 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             systemPrompt,
             fullPrompt,
             deltaPrompt: "",
+            reuseConvKey: "",
             reuseChatUrl: "",
             reuseNavGen: 0,
             allFiles,
             deltaFiles: [],
             timeoutSec,
+            maxConcurrency,
+            signal: abortController.signal,
           });
           if (r && r.ok !== false && r.text) {
             result = r;
@@ -1193,8 +1607,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         }
       }
 
-      // Optional cross-provider fallback (only if opted in via x-ai-fallback or openai.json)
-      if (!result && !clientAborted && fallbackChain.length) {
+      // Optional cross-provider fallback (only if no tokens were already streamed)
+      const alreadyStreamedContent = Boolean(streamCtrl && streamCtrl.getEmittedContent());
+      if (!result && !clientAborted && !alreadyStreamedContent && fallbackChain.length) {
         if (isStream && !sseStarted) {
           scheduleSse({ "x-aiws-provider": fallbackChain[0], "x-aiws-account": "main", "x-aiws-reused": "false" });
         }
@@ -1209,11 +1624,15 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
               systemPrompt,
               fullPrompt,
               deltaPrompt: "",
+              reuseConvKey: "",
               reuseChatUrl: "",
               reuseNavGen: 0,
               allFiles,
               deltaFiles: [],
               timeoutSec,
+              maxConcurrency,
+              onStream: isStream && fbProvider === "aistudio" ? (d) => streamCtrl.onUpstreamDelta(d) : null,
+              signal: abortController.signal,
             });
             if (r && r.ok !== false && r.text) {
               result = r;
@@ -1244,20 +1663,24 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           status = 401;
           type = "authentication_error";
           errCode = "authentication_error";
+        } else if (code === "PERMISSION_DENIED" || /does not have permission/i.test(msg)) {
+          status = 403;
+          type = "permission_error";
+          errCode = "permission_denied";
         } else if (code === "TIMEOUT" || /timeout|timed out/i.test(msg)) {
           status = 504;
           type = "timeout";
           errCode = "timeout";
         }
         if (sseStarted) {
-          writeSseChunk(res, { error: { message: msg, type, param: null, code: errCode } });
+          writeSseError(res, { message: msg, type, param: null, code: errCode });
           res.write("data: [DONE]\n\n");
           return res.end();
         }
         return sendOpenAIError(res, status, msg, type, errCode);
       }
 
-      // Post-process output: stop sequences, tool-call parsing, JSON fence cleanup
+      // Post-process complete output: stop sequences, tool-call parsing, JSON fence cleanup
       let rawText = applyStopSequences(String(result.text || ""), stop);
       let finalContent = rawText;
       let parsedToolCalls = [];
@@ -1270,50 +1693,49 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         finalContent = cleanJsonOutput(finalContent, responseFormat);
       }
 
-      // Save prefix cache immediately (using chat_url OR live nav_gen) so immediate Turn 2 always reuses (~2s!)
+      // Save multi-conversation prefix cache entry without clobbering sibling conversations on the same account!
       if (usedProvider === "aistudio") {
         const effectiveUrl = result.chat_url || lateChatUrl || "";
         const navGen = Number(result.nav_gen || 0);
         savedPrefixAccount = usedAccount;
         savedNavGen = navGen;
-        savePrefixEntry(usedAccount, {
-          chatUrl: effectiveUrl,
-          navGen,
-          modelId: spec.normalizedModel,
-          effort: spec.effort,
-          systemHash,
-          turns,
-          assistantText: finalContent,
-          assistantToolCalls: parsedToolCalls,
-        });
+        savedPrefixConvKey =
+          savePrefixEntry(usedAccount, {
+            convKey: matchedConvKey,
+            chatUrl: effectiveUrl,
+            navGen,
+            slotId: result.slot_id ?? null,
+            modelId: spec.normalizedModel,
+            effort: spec.effort,
+            systemHash,
+            turns,
+            assistantText: finalContent,
+            assistantToolCalls: parsedToolCalls,
+          }) || "";
       }
 
-      const id = `chatcmpl-${crypto.randomBytes(12).toString("hex")}`;
-      const created = Math.floor(Date.now() / 1000);
       const finish_reason = parsedToolCalls.length ? "tool_calls" : "stop";
       const usage = mapUsage(result.usage);
       const modelOut = body.model || `${usedProvider}/${spec.normalizedModel || spec.model}`;
       const thoughts = result.thoughts ? String(result.thoughts) : "";
+      const respHeaders = {
+        "x-aiws-provider": usedProvider,
+        "x-aiws-account": usedAccount,
+        "x-aiws-reused": result.reused ? "true" : "false",
+        ...(result.slot_id !== undefined && result.slot_id !== null ? { "x-aiws-slot": String(result.slot_id) } : {}),
+      };
 
       if (isStream) {
         if (!sseStarted) {
-          startSse({
-            "x-aiws-provider": usedProvider,
-            "x-aiws-account": usedAccount,
-            "x-aiws-reused": result.reused ? "true" : "false",
-          });
+          startSse(respHeaders);
           clearSseTimers();
         }
-        return streamOpenAIResult(res, {
-          id,
-          created,
-          model: modelOut,
-          content: finalContent,
+        return streamCtrl.finalize({
+          finalContent,
           thoughts,
-          tool_calls: parsedToolCalls,
-          finish_reason,
+          toolCalls: parsedToolCalls,
+          finishReason: finish_reason,
           usage,
-          includeUsage,
         });
       }
 
@@ -1337,15 +1759,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           choices: [{ index: 0, message, logprobs: null, finish_reason }],
           usage,
         },
-        {
-          "x-aiws-provider": usedProvider,
-          "x-aiws-account": usedAccount,
-          "x-aiws-reused": result.reused ? "true" : "false",
-        }
+        respHeaders
       );
     } finally {
       clearSseTimers();
-      // Clean up decoded base64 temp files
       for (const fp of tempFiles) {
         try {
           fs.unlinkSync(fp);
@@ -1356,10 +1773,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
   /**
    * Main HTTP handler for `/v1/*` and `/openai/*` routes.
-   * Returns `true` if the route was handled, `false` otherwise.
    */
   async function handleRequest(req, res, urlPath, { loopbackToken }) {
-    // CORS preflight for browser/Electron IDE clients
     if (req.method === "OPTIONS" && urlPath.startsWith("/v1/")) {
       res.writeHead(204, {
         "Access-Control-Allow-Origin": "*",
@@ -1371,7 +1786,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       return true;
     }
 
-    // Admin routes for `ai-cli openai ...` (require loopbackToken)
     if (urlPath.startsWith("/openai/")) {
       const auth = req.headers.authorization || "";
       if (auth !== `Bearer ${loopbackToken}`) {
@@ -1384,22 +1798,42 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         for (const [acc, until] of cooldownUntil.entries()) {
           if (until > Date.now()) cooldowns[acc] = Math.ceil((until - Date.now()) / 1000);
         }
+        const prefixSummary = {};
+        for (const [acc, map] of prefixCache.entries()) {
+          if (map.size > 0) prefixSummary[acc] = map.size;
+        }
+        const activeInFlight = {};
+        for (const [acc, cnt] of inFlight.entries()) {
+          if (cnt > 0) activeInFlight[acc] = cnt;
+        }
         sendOpenAIJson(res, 200, {
           ok: true,
           enabled: cfg.enabled,
           autostart: cfg.autostart,
           fallback: cfg.fallback,
+          max_concurrency_per_account: cfg.max_concurrency_per_account,
+          streaming_mode: "realtime-jspb-rpc",
           base_url: `http://127.0.0.1:${port}/v1`,
           key_path: store.keyPath,
           api_key: store.ensureKey(),
           cooldowns_sec: cooldowns,
-          prefix_cache_accounts: [...prefixCache.keys()],
+          in_flight_by_account: activeInFlight,
+          prefix_cache_accounts: Object.keys(prefixSummary),
+          prefix_cache_conversations: prefixSummary,
         });
         return true;
       }
       if (req.method === "POST" && urlPath === "/openai/config") {
         const body = await readJsonBody(req);
         const next = store.setConfig(body || {});
+        try {
+          for (const acc of getGoogleAccounts()) {
+            const mgr = pool.peek ? pool.peek("aistudio", acc) : null;
+            if (mgr && mgr._chat && typeof mgr._chat.setMaxSlots === "function") {
+              mgr._chat.setMaxSlots(next.max_concurrency_per_account);
+            }
+          }
+        } catch {}
         onConfigChanged(next);
         sendOpenAIJson(res, 200, { ok: true, ...next, base_url: `http://127.0.0.1:${port}/v1` });
         return true;
@@ -1414,7 +1848,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
     if (!urlPath.startsWith("/v1/")) return false;
 
-    // Auth check: accept persistent openai.key OR loopback.token (case-insensitive Bearer prefix)
     const authMatch = /^Bearer\s+(.+)$/i.exec(String(req.headers.authorization || "").trim());
     const providedKey = authMatch ? authMatch[1].trim() : "";
     const expectedKey = store.ensureKey();
@@ -1423,7 +1856,6 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       return true;
     }
 
-    // Enabled toggle check
     const cfg = store.getConfig();
     if (!cfg.enabled) {
       sendOpenAIError(
@@ -1475,6 +1907,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 module.exports = {
   createOpenAIRouter,
   createOpenAIConfigStore,
+  createStreamingOutputController,
   parseModelSpec,
   normalizeMessages,
   buildToolSystemPrompt,

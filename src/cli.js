@@ -7,7 +7,7 @@
 const http = require("node:http");
 const fs = require("node:fs");
 const path = require("node:path");
-const { spawn } = require("node:child_process");
+const { spawn, spawnSync } = require("node:child_process");
 const { packCodeContext } = require("./code_packer");
 const { loadSessions, findSession, upsertSession } = require("./session_store");
 const { runBatchTtsScript } = require("./tts_runner");
@@ -87,13 +87,33 @@ function resolveShellLaunch(hidden = true) {
   return { exe, args, cwd: path.dirname(exe) };
 }
 
-async function ensureShellRunning(hidden = true) {
-  if (await isShellAlive()) return;
-  const { exe, args, cwd } = resolveShellLaunch(hidden);
+function spawnDetachedBreakaway(exe, args, cwd, hidden) {
+  if (process.platform === "win32") {
+    try {
+      // Spawn via WMI Win32_Process.Create so AIWebShell.exe breaks out of any caller Job Object
+      // (e.g. Pi / OpenCode / Claude Code / Orca tool subshells with KILL_ON_JOB_CLOSE).
+      const quoteCmd = (s) => `"${String(s).replace(/"/g, '\\"')}"`;
+      const cmdLine = [quoteCmd(exe), ...args.map(quoteCmd)].join(" ");
+      const psEsc = (s) => String(s).replace(/'/g, "''");
+      const psScript = `$r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = '${psEsc(cmdLine)}'; CurrentDirectory = '${psEsc(cwd)}' }; if ($r.ReturnValue -ne 0) { exit 1 }`;
+      const r = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", psScript], {
+        windowsHide: true,
+        timeout: 8000,
+        stdio: "ignore",
+      });
+      if (r.status === 0) return;
+    } catch {}
+  }
   const childEnv = { ...process.env };
   delete childEnv.ELECTRON_RUN_AS_NODE;
   const child = spawn(exe, args, { cwd, env: childEnv, detached: true, stdio: "ignore", windowsHide: hidden });
   child.unref();
+}
+
+async function ensureShellRunning(hidden = true) {
+  if (await isShellAlive()) return;
+  const { exe, args, cwd } = resolveShellLaunch(hidden);
+  spawnDetachedBreakaway(exe, args, cwd, hidden);
 
   const deadline = Date.now() + 15000;
   while (Date.now() < deadline) {
@@ -128,6 +148,7 @@ function parseArgs(argv) {
     else if (a === "--all") opts.all = true;
     else if (a === "--refresh") opts.refresh = true;
     else if (a === "--rotate") opts.rotate = true;
+    else if (a === "--raw") opts.raw = true;
     else if (a === "--grounding") opts.grounding = true;
     else if (a === "--no-grounding") opts.grounding = false;
     else if (a === "--file" || a === "-f") opts.files.push(argv[++i]);
@@ -354,7 +375,8 @@ Global Commands:
 OpenAI-Compatible API (http://127.0.0.1:19450/v1 — for Cline, Roo Code, OpenCode, Continue, Cursor, SDKs):
   openai status                                    Show base_url, persistent API key, enabled state & quota cooldowns
   openai start | stop                              Enable or disable /v1/* endpoints (without quitting shell)
-  openai key [--rotate]                            Print persistent API key (or generate a new one)
+  openai key [--rotate] [--raw]                    Print persistent API key (--raw prints bare key & auto-starts shell)
+  openai concurrency <1..8>                        Set max parallel AI Studio chat slots per Google account (default: 4)
   openai autostart <on|off>                        Toggle Start with Windows (hidden in Tray)
   openai fallback <gemini,chatgpt|none>            Set default cross-provider fallback when all AI Studio accounts hit 429
 
@@ -953,9 +975,24 @@ async function main() {
           if (opts.rotate) {
             out = await httpJson("POST", "/openai/rotate-key", {}, 10000);
           } else {
-            const st = await httpJson("GET", "/openai/status", null, 10000);
+            let st = await httpJson("GET", "/openai/status", null, 10000);
+            if (opts.raw && !st.enabled) {
+              await httpJson("POST", "/openai/config", { enabled: true }, 10000);
+              st = await httpJson("GET", "/openai/status", null, 10000);
+            }
+            if (opts.raw) {
+              process.stdout.write(String(st.api_key || "").trim());
+              return;
+            }
             out = { ok: true, base_url: st.base_url, api_key: st.api_key, key_path: st.key_path };
           }
+        } else if (sub === "concurrency" || sub === "slots") {
+          const n = Number(positional[1]);
+          if (!Number.isFinite(n) || n < 1 || n > 8) {
+            throw new Error("Usage: ai-cli openai concurrency <1..8>");
+          }
+          await ensureShellRunning(true);
+          out = await httpJson("POST", "/openai/config", { max_concurrency_per_account: Math.floor(n) }, 10000);
         } else if (sub === "autostart") {
           const val = String(positional[1] || "").toLowerCase();
           if (!["on", "off", "true", "false", "1", "0"].includes(val)) {
@@ -968,7 +1005,7 @@ async function main() {
           await ensureShellRunning(true);
           out = await httpJson("POST", "/openai/config", { fallback: val.toLowerCase() === "none" ? "" : val }, 10000);
         } else {
-          throw new Error("Usage: ai-cli openai <status|start|stop|key [--rotate]|autostart on|off|fallback gemini,chatgpt|none>");
+          throw new Error("Usage: ai-cli openai <status|start|stop|key [--rotate] [--raw]|concurrency 1..8|autostart on|off|fallback gemini,chatgpt|none>");
         }
         break;
       }

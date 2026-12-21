@@ -1,7 +1,7 @@
 ---
 name: ai-web-shell
 description: >-
-  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` (multi-account, 1-click Chrome login) for: (1) AI Studio Chat without API key using Google AI Pro/Ultra quota (`helium` fast / `neon` coding / `carbon` flagship, file upload via Drive, live `models`, `doctor`, async `submit`/`collect`/`read`, `--fallback`), (2) OpenAI-Compatible `/v1` API (`http://127.0.0.1:19450/v1`, persistent `openai.key`, Tray toggle, SSE keepalive, Tool-Call Shim, Hybrid Prefix Reuse, multi-account 429 rotation for Cline/Roo/OpenCode/Continue/Cursor), (3) Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video + motion transfer, Lyria music, Deep Research, async Computer Tasks), (4) ChatGPT Web + Projects (GPT-6.2 / GPT-6 / GPT-5.6 Sol, Hybrid API, Create image, Web search, Deep research), AND (5) $0 Multi-Engine TTS (`ai-cli tts` via AI Studio 70 voices, ChatGPT 9 Neural voices, Gemini 0.3s direct). Zero MCP startup overhead. Use whenever the user asks to call Gemini, AI Studio, or ChatGPT, connect an OpenAI-compatible coding agent, manage accounts/login/cookies, synthesize $0 TTS, or generate images/Veo videos/Deep Research.
+  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` (multi-account, 1-click Chrome login) for: (1) AI Studio Chat without API key using Google AI Pro/Ultra quota (`helium` fast / `neon` coding / `carbon` flagship, multi-slot parallel execution on 1 account, file upload via Drive, live `models`, `doctor`, async `submit`/`collect`/`read`, `--fallback`), (2) OpenAI-Compatible `/v1` API (`http://127.0.0.1:19450/v1`, persistent `openai.key`, Tray toggle, real-time JSPB RPC token SSE streaming, parallel multi-slot & multi-conversation LRU Prefix Reuse on 1 account, Tool-Call Shim, multi-account 429 rotation for Pi/OpenCode/Hermes/Cline/Roo/Continue/Cursor), (3) Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video + motion transfer, Lyria music, Deep Research, async Computer Tasks), (4) ChatGPT Web + Projects (GPT-6.2 / GPT-6 / GPT-5.6 Sol, Hybrid API, Create image, Web search, Deep research), AND (5) $0 Multi-Engine TTS (`ai-cli tts` via AI Studio 70 voices, ChatGPT 9 Neural voices, Gemini 0.3s direct). Zero MCP startup overhead. Use whenever the user asks to call Gemini, AI Studio, or ChatGPT, connect an OpenAI-compatible coding agent, manage accounts/login/cookies, synthesize $0 TTS, or generate images/Veo videos/Deep Research.
 ---
 
 # AI Web Shell — Unified Portable CLI (`ai-cli`)
@@ -29,7 +29,7 @@ All commands output structured JSON to `stdout` and require **zero Python / zero
 ```powershell
 & $AI status --start                                             # Unified status of Gemini + AI Studio + ChatGPT & RAM
 & $AI warm [all|gemini|chatgpt|aistudio]                         # Pre-warm hidden tabs in tray (2h idle keep-warm)
-& $AI openai status|start|stop|key|autostart|fallback            # Manage OpenAI-compatible /v1 API (persistent key + Tray toggle)
+& $AI openai status|start|stop|key|concurrency|autostart|fallback # Manage OpenAI-compatible /v1 API (real-time SSE + parallel slots)
 & $AI pack .\src --compress --out context.md                     # Pack files/dirs into ONE AI-ready .md/.xml (zero-dep)
 & $AI sessions [--provider all|aistudio|gemini|chatgpt] [-l 20]  # List saved async sessions (job_id, chat_url, status)
 & $AI fetch <job_id|chat_url|uuid> --out-md result.md            # Fetch result of any submitted/timed-out session (3 providers)
@@ -223,15 +223,16 @@ Runs inside the System Tray shell with a **persistent API key** (`%APPDATA%\ai-w
 
 | Goal | Command |
 | --- | --- |
-| Status, Base URL & API key | `& $AI openai status` · `& $AI openai key [--rotate]` |
+| Status, Base URL & API key | `& $AI openai status` · `& $AI openai key [--rotate] [--raw]` |
 | Enable / Disable `/v1/*` live | `& $AI openai start` · `& $AI openai stop` *(or System Tray checkbox)* |
+| Parallel slots per Google account (`1..8`, default `4`) | `& $AI openai concurrency 4` |
 | Start with Windows (hidden in Tray) | `& $AI openai autostart on` *(or `off`)* |
 | Default failover on all-429 | `& $AI openai fallback gemini,chatgpt` *(or `none`)* |
 
 - **Endpoints**: `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/chat/completions` (CORS enabled, 32 MB body limit).
 - **Model syntax**: `[<account>@][<provider>/]<model>[:<effort>]` — e.g. `aistudio/helium`, `aistudio/neon:medium`, `aistudio/carbon:high`, `work@aistudio/neon`, `gemini/carbon`, `chatgpt/gpt-6.2`.
-- **Optional headers**: `X-AI-Account`, `X-AI-Fallback` (e.g. `gemini,chatgpt`), `X-AI-Timeout` (seconds). Response headers report `x-aiws-provider`, `x-aiws-account`, `x-aiws-reused`.
-- **Coding Agent features**: SSE streaming (`stream: true`, `include_usage`, 10s `: keepalive`), Prompt-based Tool-Call Shim (`tools` / `tool_choice` → `tool_calls` + `role: "tool"`), `response_format` (`json_object` / `json_schema`), `reasoning_effort`, multimodal base64 `image_url`, **Hybrid Smart Prefix Reuse** (`x-aiws-reused: true`, ~2s/turn including tool loops), and automatic 15-min cooldown + multi-account Google rotation on `429`.
+- **Optional headers**: `X-AI-Account`, `X-AI-Fallback` (e.g. `gemini,chatgpt`), `X-AI-Timeout` (seconds). Response headers report `x-aiws-provider`, `x-aiws-account`, `x-aiws-reused`, `x-aiws-slot`.
+- **Coding Agent features**: **Real-time token-by-token SSE streaming** directly from AI Studio's progressive JSPB RPC (`reasoning_content` + `content` deltas live as generated, `include_usage`, `event: error` mid-stream spec, instant `AbortSignal` propagation), **Parallel Multi-Slot Pool on 1 Account** (`max_concurrency_per_account: 4` default, lazy-spawned & idle-evicted after 5m) + **20-conversation LRU Prefix Reuse** (`x-aiws-reused: true`, ~2s/turn across concurrent Pi/OpenCode/Hermes sessions without waiting or tab eviction), Prompt-based Tool-Call Shim (zero `<tool_call>` XML leakage during live stream), `response_format` (`json_object` / `json_schema`), multimodal base64 `image_url`, and automatic 15-min cooldown + multi-account Google rotation on `429`.
 
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 

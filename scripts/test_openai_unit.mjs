@@ -108,6 +108,63 @@ await test("parseToolCalls: single, parallel, fenced, nested code, unclosed & ma
   const r4 = oai.parseToolCalls("<tool_call>{not valid json at all</tool_call>", tools);
   assert.equal(r4.tool_calls.length, 0);
   assert.ok(r4.content.includes("<tool_call>"));
+
+  // Multiline literal newlines + unescaped bash/Windows backslashes inside <tool_call> JSON strings (exact Pi run 37 & 39 bug!)
+  const toolsBash = [
+    { type: "function", function: { name: "bash", parameters: {} } },
+    { type: "function", function: { name: "read", parameters: {} } },
+  ];
+  const rawMultiline =
+    '<tool_call>{"name":"bash","arguments":{"command":"LOCK=\'D:/youtube/shorts_factory/logs/runner.lock\'\nNOW=$(date +%s)\nif [ -f \\"$LOCK\\" ]; then\n  echo \'LOCKED\'\nfi"}}</tool_call>';
+  const rMulti = oai.parseToolCalls(rawMultiline, toolsBash);
+  assert.equal(rMulti.tool_calls.length, 1, "multiline raw newline inside <tool_call> JSON string must parse cleanly");
+  assert.equal(rMulti.content, null, "must NEVER leak raw <tool_call> as prose content");
+  assert.ok(JSON.parse(rMulti.tool_calls[0].function.arguments).command.includes("NOW=$(date +%s)\nif"));
+
+  // Unescaped Windows path backslashes fallback (Pass 3)
+  const rawWinPath = '<tool_call>{"name":"read","arguments":{"path":"D:\\youtube\\shorts_factory\\state.json"}}</tool_call>';
+  const rWin = oai.parseToolCalls(rawWinPath, toolsBash);
+  assert.equal(rWin.tool_calls.length, 1);
+  assert.equal(rWin.content, null);
+
+  // Hallucinated <tool_result> / [Tool] / mitigation:thought roleplay tail AFTER </tool_call> must be stripped & trigger early stop!
+  const rawHallucinated = [
+    '<tool_call>{"name":"bash","arguments":{"command":"echo 1"}}</tool_call>',
+    '<tool_call>{"name":"read","arguments":{"path":"SOP.md"}}</tool_call>',
+    "[Tool]",
+    '<tool_result id="call_fake">LOCK_FREE</tool_result>',
+    "mitigation:thought\nFake continuation",
+    '<tool_call>{"name":"bash","arguments":{"command":"rm -rf fake_speculative_call"}}</tool_call>',
+  ].join("\n");
+  const boundCheck = oai.inspectToolCallBoundaries(rawHallucinated);
+  assert.equal(boundCheck.shouldEarlyStop, true);
+  assert.equal(boundCheck.reason, "hallucinated_turn_boundary");
+  const rHall = oai.parseToolCalls(rawHallucinated, toolsBash);
+  assert.equal(rHall.tool_calls.length, 2, "must ONLY keep pre-hallucination tool calls and discard speculative post-tool_result calls");
+  assert.equal(rHall.content, null, "must strip hallucinated <tool_result> / mitigation:thought prose completely");
+
+  // Runaway duplicate <tool_call> repetition loop (exact Pi run 36 805-call bug!) collapses duplicates & triggers early stop
+  const dupBlock = '<tool_call>{"name":"bash","arguments":{"command":"Get-Item state.json"}}</tool_call>';
+  const rawLoop = Array.from({ length: 25 }, () => dupBlock).join("\n");
+  const loopCheck = oai.inspectToolCallBoundaries(rawLoop);
+  assert.equal(loopCheck.shouldEarlyStop, true);
+  assert.equal(loopCheck.reason, "duplicate_tool_loop");
+  const rLoop = oai.parseToolCalls(rawLoop, toolsBash);
+  assert.equal(rLoop.tool_calls.length, 1, "consecutive duplicate tool calls in a repetition loop must collapse to 1");
+  assert.equal(rLoop.content, null);
+
+  // Embedded <tool_result> INSIDE a valid write_file JSON string argument must NOT trigger false early-stop!
+  const rawLegitEdit =
+    '<tool_call>{"name":"write_file","arguments":{"path":"src/oai.js","content":"const s = \\"<tool_result>ok</tool_result>\\";"}}</tool_call>';
+  assert.equal(oai.inspectToolCallBoundaries(rawLegitEdit).shouldEarlyStop, false);
+  const rLegit = oai.parseToolCalls(rawLegitEdit, tools);
+  assert.equal(rLegit.tool_calls.length, 1);
+
+  // Outbound UTF-8 sanitizer repairs lone UTF-16 surrogates & NUL bytes (prevents AISTUDIO_GRPC_3 invalid argument)
+  const dirty = "hello\x00world\uD800tail\uDC00end";
+  const cleaned = oai.sanitizeOutboundUtf8(dirty);
+  assert.ok(!cleaned.includes("\x00"));
+  assert.equal(Buffer.from(cleaned, "utf8").toString("utf8"), cleaned);
 });
 
 await test("cleanJsonOutput & applyStopSequences", () => {
@@ -1034,7 +1091,7 @@ try {
         messages: [{ role: "user", content: "Daily failover turn 1" }],
       });
       assert.equal(d1.status, 200);
-      assert.equal(d1.headers.get("x-aiws-model-used"), "aistudio/gemini-helium");
+      assert.equal(d1.headers.get("x-aiws-model-used"), "aistudio/gemini-3.1-pro-preview");
       assert.equal(d1.headers.get("x-aiws-fallback-reason"), "daily_model_quota");
 
       const callsAfterD1 = runCalls.length;
@@ -1048,10 +1105,10 @@ try {
         ],
       });
       assert.equal(d2.status, 200);
-      assert.equal(d2.headers.get("x-aiws-model-used"), "aistudio/gemini-helium");
+      assert.equal(d2.headers.get("x-aiws-model-used"), "aistudio/gemini-3.1-pro-preview");
       assert.equal(d2.headers.get("x-aiws-fallback-reason"), "daily_model_quota_cached");
-      assert.equal(d2.headers.get("x-aiws-reused"), "true", "Turn 2 during daily failover MUST hit Prefix Reuse on helium!");
-      assert.equal(runCalls.length - callsAfterD1, 1, "Turn 2 MUST skip dead neon completely (only 1 call directly to helium)!");
+      assert.equal(d2.headers.get("x-aiws-reused"), "true", "Turn 2 during daily failover MUST hit Prefix Reuse on gemini-3.1-pro-preview!");
+      assert.equal(runCalls.length - callsAfterD1, 1, "Turn 2 MUST skip dead neon completely (only 1 call directly to gemini-3.1-pro-preview)!");
       void callsBeforeDaily;
     } finally {
       srv.close();

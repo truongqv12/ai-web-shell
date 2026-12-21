@@ -429,11 +429,11 @@ function classifyGrpcError(grpcErr, accountName = "", tier = null) {
     return new AIStudioError("AUTH_REQUIRED", `AI Studio authentication required: ${message}`);
   }
   if (code === 7) {
-    // Missing tier header on gRPC code 7 = cold BrowserWindow clicked Run before G1/auth interceptor hydrated
-    if (!tier) {
-      return new AIStudioError("AISTUDIO_PERMISSION_BOOTSTRAP", message, { retryable: true, tier: null });
-    }
-    return new AIStudioError("AISTUDIO_PERMISSION_DENIED", message, { retryable: false, tier });
+    // Expired SAPISIDHASH / stale tab or cold BrowserWindow permission race: dispose slot & retry cleanly
+    return new AIStudioError("AISTUDIO_PERMISSION_DENIED", message, { retryable: true, tier });
+  }
+  if (code === 3) {
+    return new AIStudioError("AISTUDIO_GRPC_3", message, { retryable: true, tier });
   }
   const retryable = code === 4 || code === 13 || code === 14;
   return new AIStudioError(`AISTUDIO_GRPC_${code}`, message, { retryable });
@@ -1215,13 +1215,20 @@ class AIStudioChat {
    *  - Resolves immediately when the outer JSPB array closes (`depth: 1 -> 0`) OR XHR finishes
    *  - Supports `AbortSignal` to cancel active generation instantly
    */
-  async _captureStreamingRpc(slot, kind, trigger, timeoutMs, { retry = null, onStream = null, onRpcStart = null, signal = null } = {}) {
+  async _captureStreamingRpc(
+    slot,
+    kind,
+    trigger,
+    timeoutMs,
+    { retry = null, onStream = null, onRpcStart = null, shouldEarlyStopText = null, signal = null } = {}
+  ) {
     await slot.ensureStreamHook();
     const wc = slot.win.webContents;
 
     let activeRpcId = null;
     let tier = null;
     let lastStatus = 0;
+    let earlyStopInfo = null;
     let parser = kind === "generate" ? createIncrementalGenerateParser(onStream) : null;
     const rawChunks = [];
 
@@ -1260,16 +1267,20 @@ class AIStudioChat {
       const finishNow = () => {
         if (kind === "generate" && parser) {
           const snap = parser.snapshot();
+          const finalText =
+            earlyStopInfo && earlyStopInfo.cutoffIdx > 0 ? snap.text.slice(0, earlyStopInfo.cutoffIdx) : snap.text;
           resolve({
             status: lastStatus || 200,
             tier,
             body: snap.rawBody,
+            earlyStopped: Boolean(earlyStopInfo),
+            earlyStopReason: earlyStopInfo ? earlyStopInfo.reason : null,
             parsed: {
-              text: snap.text,
+              text: finalText,
               thoughts: snap.thoughts,
               usage: snap.usage,
-              finish_reason: snap.finishReason,
-              grpc_error: snap.grpcError,
+              finish_reason: snap.finishReason || (earlyStopInfo ? 1 : null),
+              grpc_error: earlyStopInfo ? null : snap.grpcError,
             },
           });
         } else {
@@ -1297,6 +1308,20 @@ class AIStudioChat {
         if (ev.type === "chunk" && ev.delta) {
           if (kind === "generate" && parser) {
             parser.feed(ev.delta);
+            if (shouldEarlyStopText && !earlyStopInfo) {
+              const snapNow = parser.snapshot();
+              if (snapNow.text && snapNow.text.includes("</tool_call>")) {
+                try {
+                  const check = shouldEarlyStopText(snapNow.text);
+                  if (check && check.shouldEarlyStop) {
+                    earlyStopInfo = check;
+                    slot.abortActiveRpc().catch(() => {});
+                    finishNow();
+                    return;
+                  }
+                } catch {}
+              }
+            }
             // Instant completion the moment gRPC-Web JSPB envelope closes `]]]`!
             if (parser.isComplete()) {
               finishNow();
@@ -1345,7 +1370,7 @@ class AIStudioChat {
   // ---------------------------------------------------------------- single attempt on a slot
 
   async _attemptOnSlot(slot, opts, attemptNo, state) {
-    const { text, modelId, effort, system, grounding, files, rpcTimeoutMs, onStream, onRpcStart, signal } = opts;
+    const { text, modelId, effort, system, grounding, files, rpcTimeoutMs, onStream, onRpcStart, shouldEarlyStopText, signal } = opts;
     if (signal?.aborted) throw new AIStudioError("AISTUDIO_ABORTED", "Request aborted", { retryable: false });
 
     const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || slot.lastChatUrl || "" : "");
@@ -1461,6 +1486,7 @@ class AIStudioChat {
         retry: () => submit(true),
         onStream: wrappedStream,
         onRpcStart,
+        shouldEarlyStopText,
         signal,
       });
     } catch (err) {
@@ -1495,10 +1521,10 @@ class AIStudioChat {
       throw new AIStudioError("AUTH_REQUIRED", `HTTP ${cap.status}: ${body.slice(0, 200)}`);
     }
     if (cap.status === 403) {
-      if (!cap.tier && /does not have permission/i.test(body)) {
-        throw new AIStudioError("AISTUDIO_PERMISSION_BOOTSTRAP", body.slice(0, 300), { retryable: !streamedAny });
-      }
-      throw new AIStudioError("AISTUDIO_PERMISSION_DENIED", `HTTP 403: ${body.slice(0, 300)}`, { retryable: false, tier: cap.tier || null });
+      throw new AIStudioError("AISTUDIO_PERMISSION_DENIED", `HTTP 403: ${body.slice(0, 300)}`, {
+        retryable: !streamedAny,
+        tier: cap.tier || null,
+      });
     }
     if (cap.status && cap.status !== 200) {
       throw new AIStudioError(`AISTUDIO_HTTP_${cap.status}`, body.slice(0, 300), { retryable: !streamedAny && cap.status >= 500 });
@@ -1542,6 +1568,8 @@ class AIStudioChat {
       thoughts: parsed.thoughts || undefined,
       usage: parsed.usage,
       finish_reason: parsed.finish_reason,
+      early_stopped: Boolean(cap.earlyStopped),
+      early_stop_reason: cap.earlyStopReason || undefined,
       subscription_tier: cap.tier || null,
       billing: cap.tier ? "google-ai-subscription" : "free-tier",
       chat_url: savedChatUrl,
@@ -1579,6 +1607,7 @@ class AIStudioChat {
       onStream: typeof input.onStream === "function" ? input.onStream : null,
       onRpcStart: typeof input.onRpcStart === "function" ? input.onRpcStart : null,
       onRetryBeforeStream: typeof input.onRetryBeforeStream === "function" ? input.onRetryBeforeStream : null,
+      shouldEarlyStopText: typeof input.shouldEarlyStopText === "function" ? input.shouldEarlyStopText : null,
       signal: input.signal || null,
     };
 
@@ -1695,7 +1724,7 @@ class AIStudioChat {
                 opts.onRetryBeforeStream({ reason: e.code, attempt: i + 1 });
               } catch {}
             }
-            if (/UNRESPONSIVE|UI_CHANGED/.test(e.code)) {
+            if (/UNRESPONSIVE|UI_CHANGED|PERMISSION_DENIED|GRPC_3/.test(e.code)) {
               await slot.dispose();
               this.owner.rendererRecycles = (this.owner.rendererRecycles || 0) + 1;
             }

@@ -528,8 +528,18 @@ async function runProviderCmd(provider, cmd, positional, opts) {
     }
     case "login": {
       await ensureShellRunning(true);
-      const tSec = Number(opts.timeoutSec || 300);
-      return httpJson("POST", "/login", { provider, account: opts.account || positional[0] || account, create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec }, (tSec + 60) * 1000);
+      const targetAcc = opts.account || positional[0] || account || "main";
+      const tSec = Number(opts.timeoutSec || 600);
+      process.stderr.write(
+        `[ai-cli] Opening Chrome for ${provider} (${targetAcc}) without remote-debugging.\n` +
+          `[ai-cli] Sign in normally until Gemini/ChatGPT loads, then CLOSE that Chrome window (X) without signing out to sync cookies...\n`
+      );
+      return httpJson(
+        "POST",
+        "/login",
+        { provider, account: targetAcc, create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec },
+        (tSec + 60) * 1000
+      );
     }
     case "import-cookies": {
       const files = [...positional, ...opts.files].filter(Boolean);
@@ -912,9 +922,17 @@ async function runAccountsCmd(positional, opts) {
     return httpJson("POST", "/accounts/default", { provider, name }, 10000);
   }
   if (sub === "remove" || sub === "rm" || sub === "delete") {
-    return httpJson("POST", "/accounts/remove", { provider, name, purge_data: Boolean(opts.purgeData) }, 30000);
+    return httpJson("POST", "/accounts/remove", { provider, name, purge_data: opts.purgeData !== false }, 30000);
   }
-  if (sub === "login" || sub === "show") {
+  if (sub === "login") {
+    const tSec = Number(opts.timeoutSec || 600);
+    process.stderr.write(
+      `[ai-cli] Opening Chrome for ${provider} (${name}) without remote-debugging.\n` +
+        `[ai-cli] Sign in normally until Gemini/ChatGPT loads, then CLOSE that Chrome window (X) without signing out to sync cookies...\n`
+    );
+    return httpJson("POST", "/login", { provider, account: name, create: Boolean(opts.create), label: opts.label || "", timeout_sec: tSec }, (tSec + 60) * 1000);
+  }
+  if (sub === "show") {
     return httpJson("POST", `/api/${provider}/show`, { account: name }, 10000);
   }
   throw new Error(usage);

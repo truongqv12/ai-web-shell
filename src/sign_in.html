@@ -23,6 +23,13 @@
     .actions { display:flex; gap:6px; flex-wrap:wrap; justify-content:flex-end; }
     button.btn { border:1px solid var(--line); background:#1f2430; color:var(--text); padding:7px 11px; border-radius:8px; font-weight:600; cursor:pointer; font-size:12px; }
     button.btn:hover { border-color:#3a4150; }
+    button.del { color:var(--err); border-color:rgba(248,81,73,.35); }
+    button.del:hover { background:rgba(248,81,73,.12); border-color:var(--err); }
+    button.del.arm { background:var(--err); border-color:var(--err); color:#fff; }
+    button.okbtn { background:var(--ok); border-color:var(--ok); color:#fff; }
+    .login-bar { display:none; margin:0 0 12px; padding:11px 14px; border-radius:12px; background:rgba(76,141,255,.12); border:1px solid rgba(76,141,255,.45); align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+    .login-bar.show { display:flex; }
+    .login-bar .msg { font-size:12.5px; line-height:1.45; flex:1; min-width:220px; }
     button.pri { background:var(--g); border-color:var(--g); color:#fff; }
     body.chatgpt button.pri { background:var(--c); border-color:var(--c); }
     button:disabled { opacity:.55; cursor:progress; }
@@ -47,6 +54,13 @@
   </header>
   <main>
     <div class="hint" id="hint"></div>
+    <div class="login-bar" id="login-bar">
+      <div class="msg" id="login-bar-msg"></div>
+      <div class="actions">
+        <button class="btn okbtn" id="btn-finish-login">✓ Tôi đã đăng nhập xong (Đồng bộ &amp; Đóng Chrome)</button>
+        <button class="btn del" id="btn-cancel-login">✕ Hủy</button>
+      </div>
+    </div>
     <div class="list" id="list"></div>
 
     <div class="add">
@@ -76,8 +90,12 @@
     const api = window.aiShellAuth;
     let current = "gemini";
     let hasChrome = true;
+    let activeLogin = null; // { provider, name }
+    let armedDeleteKey = "";
+    let armedTimer = null;
     const $ = (id) => document.getElementById(id);
     const fam = () => (current === "chatgpt" ? "chatgpt" : "google");
+    const cleanErr = (err) => String((err && err.message) || err || "").replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
     const toast = (msg, cls = "") => { $("toast").className = cls; $("toast").textContent = msg; };
 
     function badgeFor(st) {
@@ -95,8 +113,16 @@
       $("tab-gemini").className = current === "gemini" ? "on" : "";
       $("tab-chatgpt").className = current === "chatgpt" ? "on" : "";
       $("hint").innerHTML = hasChrome
-        ? "Bấm <b>Đăng nhập bằng Chrome</b> = tự động hoá đúng trick <b>Ẩn danh + accounts.google.com/robots.txt</b>: Chrome thật mở với profile tạm → bạn đăng nhập (passkey/2FA OK) → app chụp toàn bộ cookie (kể cả LSID) → đóng Chrome <b>không đăng xuất</b> &amp; xoá profile tạm → phiên chỉ còn trong app, app tự gia hạn."
-        : "<span class='err'>Không tìm thấy Chrome/Edge.</span> Cài Chrome hoặc đặt biến AI_CHROME_PATH; tạm thời dùng <b>Mở cửa sổ</b> hoặc nạp cookie thủ công.";
+        ? "Bấm <b>Đăng nhập bằng Chrome</b> → Chrome thật mở ở chế độ chuẩn (<b>không gắn debugger lúc đăng nhập</b> nên không bao giờ bị Google chặn <i>\"This browser or app may not be secure\"</i>). Sau khi đăng nhập xong và thấy trang Gemini/ChatGPT hiện ra, hãy bấm <b>✓ Tôi đã đăng nhập xong</b> (hoặc đóng cửa sổ Chrome <b>X</b>, không đăng xuất) để app tự hút toàn bộ cookie vào tài khoản riêng."
+        : "<span class='err'>Không tìm thấy Chrome/Edge.</span> Cài Chrome hoặc đặt biến AI_CHROME_PATH; tạm thời dùng nạp cookie thủ công bên dưới.";
+
+      const bar = $("login-bar");
+      if (activeLogin) {
+        bar.className = "login-bar show";
+        $("login-bar-msg").innerHTML = `Đang mở Chrome chuẩn cho tài khoản <b>${activeLogin.name}</b>. Hãy đăng nhập trên cửa sổ Chrome vừa mở cho tới khi vào được trang chính, sau đó bấm nút màu xanh bên cạnh (hoặc đóng cửa sổ Chrome):`;
+      } else {
+        bar.className = "login-bar";
+      }
 
       const all = await api.listAccounts().catch(() => null);
       const accounts = (all && all[fam()] && all[fam()].accounts) || [{ name: "main", is_default: true }];
@@ -104,39 +130,123 @@
       list.innerHTML = "";
       $("adv-acc").innerHTML = accounts.map((a) => `<option value="${a.name}">${a.name}</option>`).join("");
 
+      const busy = Boolean(activeLogin);
       for (const a of accounts) {
         const el = document.createElement("div");
         el.className = "acc";
+        const delKey = `${current}:${a.name}`;
+        const isArmed = armedDeleteKey === delKey;
+        const canRemove = a.name !== "main";
         el.innerHTML = `
           <div>
             <div class="name">${a.name}${a.is_default ? '<span class="badge b-def">mặc định</span>' : ""}<span class="st">${badgeFor(null)}</span></div>
             <div class="meta">${a.label || a.email || a.partition}${a.last_used_at ? " · dùng lần cuối " + new Date(a.last_used_at).toLocaleString() : ""}</div>
           </div>
           <div class="actions">
-            <button class="btn pri" data-act="login" ${hasChrome ? "" : "disabled"}>Đăng nhập bằng Chrome</button>
-            <button class="btn" data-act="show">Mở cửa sổ</button>
+            <button class="btn pri" data-act="login" ${hasChrome && !busy ? "" : "disabled"}>Đăng nhập bằng Chrome</button>
+            <button class="btn" data-act="show" title="Mở cửa sổ trình duyệt bên trong app (chỉ xem sau khi đã đăng nhập bằng Chrome)">Mở cửa sổ</button>
+            ${!a.is_default ? `<button class="btn" data-act="default" ${busy ? "disabled" : ""}>Đặt mặc định</button>` : ""}
+            ${
+              canRemove
+                ? `<button class="btn del${isArmed ? " arm" : ""}" data-act="remove">${isArmed ? "Chắc chắn xóa?" : "Xóa"}</button>`
+                : `<button class="btn del${isArmed ? " arm" : ""}" data-act="clear-session">${isArmed ? "Xác nhận xóa phiên?" : "Xóa phiên"}</button>`
+            }
           </div>`;
         list.appendChild(el);
         api.accountStatus(current, a.name).then((st) => { el.querySelector(".st").innerHTML = badgeFor(st); }).catch(() => {});
         el.querySelectorAll("button[data-act]").forEach((b) => (b.onclick = () => act(b, b.dataset.act, a.name)));
       }
+      $("btn-add").disabled = busy;
+    }
+
+    function armOrConfirm(key, promptMsg) {
+      if (armedDeleteKey !== key) {
+        armedDeleteKey = key;
+        if (armedTimer) clearTimeout(armedTimer);
+        armedTimer = setTimeout(() => {
+          armedDeleteKey = "";
+          render();
+        }, 4500);
+        toast(promptMsg, "muted");
+        render();
+        return false;
+      }
+      armedDeleteKey = "";
+      if (armedTimer) {
+        clearTimeout(armedTimer);
+        armedTimer = null;
+      }
+      return true;
     }
 
     async function act(btn, action, name) {
       if (action === "show") return api.showWindow(current, name);
-      const buttons = document.querySelectorAll("button");
-      buttons.forEach((b) => (b.disabled = true));
-      toast(`Đang mở Chrome (profile tạm, như Ẩn danh) cho '${name}'… đăng nhập xong app tự chụp cookie qua robots.txt, đóng Chrome (không đăng xuất) và xoá profile tạm.`, "muted");
+      if (action === "default") {
+        try {
+          await api.setDefaultAccount(current, name);
+          toast(`✓ Đã đặt '${name}' làm tài khoản mặc định.`, "ok");
+          render();
+        } catch (err) {
+          toast(cleanErr(err), "err");
+        }
+        return;
+      }
+      if (action === "remove") {
+        if (!armOrConfirm(`${current}:${name}`, `Bấm 'Chắc chắn xóa?' lần nữa để xóa hoàn toàn tài khoản '${name}' và cookie của nó.`)) return;
+        try {
+          await api.removeAccount(current, name, true);
+          toast(`✓ Đã xóa tài khoản '${name}'.`, "ok");
+          render();
+        } catch (err) {
+          toast(cleanErr(err), "err");
+        }
+        return;
+      }
+      if (action === "clear-session") {
+        if (!armOrConfirm(`${current}:${name}`, `Bấm 'Xác nhận xóa phiên?' lần nữa để đăng xuất / xóa cookie của tài khoản mặc định '${name}'.`)) return;
+        try {
+          await api.clearAccountSession(current, name);
+          toast(`✓ Đã xóa phiên đăng nhập của '${name}'.`, "ok");
+          render();
+        } catch (err) {
+          toast(cleanErr(err), "err");
+        }
+        return;
+      }
+
+      activeLogin = { provider: current, name };
+      toast(`Đang mở Chrome chuẩn cho '${name}'… Đăng nhập xong hãy bấm "✓ Tôi đã đăng nhập xong" (hoặc đóng cửa sổ Chrome).`, "muted");
+      render();
       try {
         const r = await api.chromeLogin(current, name);
-        toast(`✓ '${name}': đồng bộ ${r.cookies_synced} cookie trong ${(r.elapsed_ms / 1000).toFixed(1)}s${r.durable ? " (có LSID — phiên bền, app tự gia hạn)" : " ⚠ chưa có LSID, phiên có thể ngắn hạn"}.`, "ok");
+        toast(`✓ '${name}': đồng bộ ${r.cookies_synced} cookie thành công${r.durable ? " (có LSID — phiên bền, app tự gia hạn)" : " ⚠ chưa có LSID, phiên có thể ngắn hạn"}.`, "ok");
       } catch (err) {
-        toast(String(err.message || err).replace(/^Error invoking remote method '[^']+': (Error: )?/, ""), "err");
+        toast(cleanErr(err), "err");
       } finally {
-        buttons.forEach((b) => (b.disabled = false));
+        activeLogin = null;
         render();
       }
     }
+
+    $("btn-finish-login").onclick = async () => {
+      if (!activeLogin) return;
+      $("btn-finish-login").disabled = true;
+      toast(`Đang đóng Chrome và đồng bộ cookie cho '${activeLogin.name}'…`, "muted");
+      try {
+        await api.finishChromeLogin(activeLogin.provider, activeLogin.name);
+      } catch (err) {
+        toast(cleanErr(err), "err");
+      } finally {
+        $("btn-finish-login").disabled = false;
+      }
+    };
+
+    $("btn-cancel-login").onclick = async () => {
+      if (!activeLogin) return;
+      try {
+        await api.cancelChromeLogin(activeLogin.provider, activeLogin.name);
+      } catch {}
+    };
 
     $("tab-gemini").onclick = () => { current = "gemini"; toast(""); render(); };
     $("tab-chatgpt").onclick = () => { current = "chatgpt"; toast(""); render(); };
@@ -153,12 +263,11 @@
         $("new-name").value = ""; $("new-label").value = "";
         await render();
         if (hasChrome) {
-          const btn = [...document.querySelectorAll(".acc")].find((el) => el.querySelector(".name").textContent.startsWith(r.name))?.querySelector('[data-act="login"]');
-          if (btn) act(btn, "login", r.name);
+          act(null, "login", r.name);
         } else {
-          toast(`Đã tạo '${r.name}'. Bấm "Mở cửa sổ" để đăng nhập.`, "ok");
+          toast(`Đã tạo '${r.name}'. Dùng mục nạp cookie thủ công bên dưới để đăng nhập.`, "ok");
         }
-      } catch (err) { toast(String(err.message || err), "err"); }
+      } catch (err) { toast(cleanErr(err), "err"); }
     };
 
     $("btn-import").onclick = async () => {
@@ -168,7 +277,7 @@
         const res = await api.importCookies(current, $("box").value, acc);
         toast(res.signed_in ? `✓ Nạp ${res.imported} cookie — đăng nhập thành công.` : `Đã nạp ${res.imported} cookie nhưng chưa thấy phiên đăng nhập.`, res.signed_in ? "ok" : "err");
         render();
-      } catch (err) { toast(String(err.message || err), "err"); }
+      } catch (err) { toast(cleanErr(err), "err"); }
     };
 
     api.chromeInfo().then((i) => { hasChrome = Boolean(i && i.chrome); render(); }).catch(() => render());

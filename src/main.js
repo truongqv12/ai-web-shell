@@ -9,7 +9,7 @@ const { CHATGPT_HOME_URL } = require("./providers/chatgpt_selectors");
 const { startLoopbackServer } = require("./loopback_server");
 const { AccountRegistry, DEFAULT_ACCOUNT } = require("./account_registry");
 const { ProviderPool } = require("./provider_pool");
-const { loginWithChrome, findChromeExecutable } = require("./chrome_login");
+const { loginWithChrome, finishActiveChromeLogin, cancelActiveChromeLogin, findChromeExecutable } = require("./chrome_login");
 
 function logCrash(tag, err) {
   try {
@@ -171,6 +171,36 @@ if (!gotLock) {
     rebuildTrayMenu();
     return r;
   });
+  ipcMain.handle("shell:remove-account", async (_e, provider, name, purgeData) => {
+    const resolved = registry.resolve(provider, name);
+    await cancelActiveChromeLogin(resolved.family, resolved.name).catch(() => {});
+    const disposed = await pool.disposeFamilyAccount(resolved.family, resolved.name);
+    const r = registry.remove(provider, name);
+    let purged = false;
+    if (purgeData !== false) purged = await pool.clearPartitionData(r.partition);
+    if (loopback && loopback.openai) {
+      loopback.openai.clearCooldowns?.();
+      loopback.openai.clearPrefixCache?.();
+    }
+    rebuildTrayMenu();
+    return { ok: true, ...r, disposed_instances: disposed, data_purged: purged };
+  });
+  ipcMain.handle("shell:default-account", (_e, provider, name) => {
+    const r = registry.setDefault(provider, name);
+    rebuildTrayMenu();
+    return { ok: true, ...r };
+  });
+  ipcMain.handle("shell:clear-account-session", async (_e, provider, name) => {
+    const resolved = registry.resolve(provider, name || "");
+    const disposed = await pool.disposeFamilyAccount(resolved.family, resolved.name);
+    const purged = await pool.clearPartitionData(resolved.partition);
+    if (loopback && loopback.openai) {
+      loopback.openai.clearCooldowns?.();
+      loopback.openai.clearPrefixCache?.();
+    }
+    rebuildTrayMenu();
+    return { ok: true, account: resolved.name, family: resolved.family, disposed_instances: disposed, data_purged: purged };
+  });
   ipcMain.handle("shell:chrome-info", () => ({ chrome: findChromeExecutable() || "" }));
   ipcMain.handle("shell:chrome-login", async (_e, provider, account) => {
     const p = provider === "chatgpt" ? "chatgpt" : "gemini";
@@ -182,7 +212,18 @@ if (!gotLock) {
       importCookies: (cookies) => mgr.importCookies(cookies, true),
     });
     registry.touch(p, acc.name);
+    rebuildTrayMenu();
     return r;
+  });
+  ipcMain.handle("shell:chrome-login-finish", (_e, provider, account) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const acc = registry.resolve(p, account || "");
+    return finishActiveChromeLogin(acc.family, acc.name);
+  });
+  ipcMain.handle("shell:chrome-login-cancel", (_e, provider, account) => {
+    const p = provider === "chatgpt" ? "chatgpt" : "gemini";
+    const acc = registry.resolve(p, account || "");
+    return cancelActiveChromeLogin(acc.family, acc.name);
   });
   ipcMain.handle("shell:account-status", async (_e, provider, account) => {
     const p = provider === "chatgpt" ? "chatgpt" : "gemini";

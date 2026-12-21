@@ -17,6 +17,8 @@ import { createRequire } from "node:module";
 const require = createRequire(import.meta.url);
 const oai = require("../src/openai_compat");
 const aistudioChat = require("../src/providers/aistudio_chat_manager");
+const { AccountRegistry } = require("../src/account_registry");
+const chromeLogin = require("../src/chrome_login");
 
 let passed = 0;
 let failed = 0;
@@ -172,6 +174,83 @@ await test("cleanJsonOutput & applyStopSequences", () => {
   assert.equal(oai.applyStopSequences("hello STOP world", "STOP"), "hello ");
   assert.equal(oai.applyStopSequences("abc END def STOP", ["STOP", "END"]), "abc ");
 });
+
+await test("AccountRegistry: add, setDefault, remove non-main (even when default), protect main", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-acc-reg-"));
+  try {
+    const reg = new AccountRegistry(dir);
+    const added = reg.add("gemini", "bokhominhthu1996", { label: "acc2" });
+    assert.equal(added.created, true);
+    assert.equal(added.partition, "persist:google-bokhominhthu1996");
+    reg.setDefault("gemini", "bokhominhthu1996");
+    assert.equal(reg.defaultName("aistudio"), "bokhominhthu1996");
+
+    // Removing a non-main account MUST succeed even if it was currently set as default (auto-resets default to main)
+    const removed = reg.remove("gemini", "bokhominhthu1996");
+    assert.equal(removed.removed, true);
+    assert.equal(reg.defaultName("gemini"), "main");
+    assert.equal(reg.list("gemini").google.accounts.length, 1);
+
+    // Built-in main cannot be deleted
+    assert.throws(() => reg.remove("gemini", "main"), /built-in/);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+if (chromeLogin.findChromeExecutable()) {
+  await test("chrome_login: 2-phase un-automated Chrome login + finishActiveChromeLogin + cancelActiveChromeLogin", async () => {
+    const srv = http.createServer((req, res) => {
+      res.writeHead(200, {
+        "Content-Type": "text/html",
+        "Set-Cookie": [
+          "__Secure-1PSID=TEST_PSID_TOKEN; Path=/; Max-Age=86400; Secure; HttpOnly",
+          "__Host-1PLSID=TEST_LSID_TOKEN; Path=/; Max-Age=86400; Secure; HttpOnly",
+        ],
+      });
+      res.end("<h1>Local Login Simulation</h1>");
+    });
+    await new Promise((r) => srv.listen(0, () => r()));
+    const lp = srv.address().port;
+    try {
+      let imported = [];
+      const loginPromise = chromeLogin.loginWithChrome({
+        family: "google",
+        account: "testacc2",
+        timeoutSec: 30,
+        startUrlOverride: `http://localhost:${lp}/login`,
+        domainFilterOverride: (d) => d === "localhost",
+        isSignedInOverride: (cks) => cks.some((c) => c.name === "__Secure-1PSID"),
+        importCookies: async (cks) => {
+          imported = cks;
+          return { ok: true, signed_in: true, imported: cks.length };
+        },
+      });
+      await new Promise((r) => setTimeout(r, 2600));
+      const fin = await chromeLogin.finishActiveChromeLogin("google", "testacc2");
+      assert.equal(fin.ok, true);
+      const res = await loginPromise;
+      assert.equal(res.ok, true);
+      assert.equal(res.durable, true);
+      assert.equal(imported.length, 2);
+
+      // Cancel flow must reject cleanly and wipe temp profile without hanging
+      const cancelPromise = chromeLogin.loginWithChrome({
+        family: "google",
+        account: "testcancel",
+        timeoutSec: 30,
+        startUrlOverride: `http://localhost:${lp}/login`,
+        importCookies: async () => ({ ok: true }),
+      });
+      const expectCancel = assert.rejects(cancelPromise, /hủy/);
+      await new Promise((r) => setTimeout(r, 1200));
+      await chromeLogin.cancelActiveChromeLogin("google", "testcancel");
+      await expectCancel;
+    } finally {
+      srv.close();
+    }
+  });
+}
 
 await test("Incremental JSPB Stream Parser: live chunks, thoughts + text deltas, sparse gRPC errors, instant envelope close", () => {
   const deltas = [];

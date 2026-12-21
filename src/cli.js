@@ -377,8 +377,11 @@ OpenAI-Compatible API (http://127.0.0.1:19450/v1 — for Cline, Roo Code, OpenCo
   openai start | stop                              Enable or disable /v1/* endpoints (without quitting shell)
   openai key [--rotate] [--raw]                    Print persistent API key (--raw prints bare key & auto-starts shell)
   openai concurrency <1..8>                        Set max parallel AI Studio chat slots per Google account (default: 4)
+  openai reuse <on|off|2..40>                      Toggle bounded chat reuse or set max turns per AI Studio chat tab (default: 8)
+  openai reset-cooldown                            Clear soft 429 cooldowns & reset cached chat prefix tabs
   openai autostart <on|off>                        Toggle Start with Windows (hidden in Tray)
-  openai fallback <gemini,chatgpt|none>            Set default cross-provider fallback when all AI Studio accounts hit 429
+  openai autofallback <on|off>                     Auto-failover to sibling AI Studio models on daily per-model quota cap (default: on)
+  openai fallback <aistudio/carbon,gemini|none>    Set default model/provider fallback on 429
 
 TTS Commands ($0 Speech Generation — AI Studio 2,000+ voices / ChatGPT 9 voices / Gemini 0.3s direct):
   tts voices [--provider all|aistudio|chatgpt|gemini]
@@ -993,6 +996,24 @@ async function main() {
           }
           await ensureShellRunning(true);
           out = await httpJson("POST", "/openai/config", { max_concurrency_per_account: Math.floor(n) }, 10000);
+        } else if (sub === "reuse") {
+          const val = String(positional[1] || "").trim().toLowerCase();
+          await ensureShellRunning(true);
+          if (["off", "false", "0"].includes(val)) {
+            await httpJson("POST", "/openai/clear-cooldowns", {}, 10000).catch(() => {});
+            out = await httpJson("POST", "/openai/config", { reuse_chat: false }, 10000);
+          } else if (["on", "true"].includes(val)) {
+            out = await httpJson("POST", "/openai/config", { reuse_chat: true }, 10000);
+          } else {
+            const n = Number(val);
+            if (!Number.isFinite(n) || n < 2 || n > 40) {
+              throw new Error("Usage: ai-cli openai reuse <on|off|2..40>");
+            }
+            out = await httpJson("POST", "/openai/config", { reuse_chat: true, max_reuse_turns: Math.floor(n) }, 10000);
+          }
+        } else if (sub === "reset-cooldown" || sub === "clear-cooldowns" || sub === "reset") {
+          await ensureShellRunning(true);
+          out = await httpJson("POST", "/openai/clear-cooldowns", {}, 10000);
         } else if (sub === "autostart") {
           const val = String(positional[1] || "").toLowerCase();
           if (!["on", "off", "true", "false", "1", "0"].includes(val)) {
@@ -1000,12 +1021,21 @@ async function main() {
           }
           await ensureShellRunning(true);
           out = await httpJson("POST", "/openai/config", { autostart: val === "on" || val === "true" || val === "1" }, 10000);
+        } else if (sub === "autofallback" || sub === "auto-fallback") {
+          const val = String(positional[1] || "").toLowerCase();
+          if (!["on", "off", "true", "false", "1", "0"].includes(val)) {
+            throw new Error("Usage: ai-cli openai autofallback <on|off>");
+          }
+          await ensureShellRunning(true);
+          out = await httpJson("POST", "/openai/config", { auto_model_fallback: val === "on" || val === "true" || val === "1" }, 10000);
         } else if (sub === "fallback") {
           const val = String(positional[1] || "").trim();
           await ensureShellRunning(true);
           out = await httpJson("POST", "/openai/config", { fallback: val.toLowerCase() === "none" ? "" : val }, 10000);
         } else {
-          throw new Error("Usage: ai-cli openai <status|start|stop|key [--rotate] [--raw]|concurrency 1..8|autostart on|off|fallback gemini,chatgpt|none>");
+          throw new Error(
+            "Usage: ai-cli openai <status|start|stop|key [--rotate] [--raw]|concurrency 1..8|reuse on|off|2..40|reset-cooldown|autostart on|off|fallback aistudio/carbon,gemini|none>"
+          );
         }
         break;
       }

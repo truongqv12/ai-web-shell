@@ -24,11 +24,17 @@ const crypto = require("node:crypto");
 
 const { normalizeModel, isChatModel } = require("./providers/aistudio_chat_manager");
 
-const COOLDOWN_MS = 15 * 60 * 1000;
-const PREFIX_TTL_MS = 30 * 60 * 1000;
+const MODEL_COOLDOWN_MS = 60 * 1000;
+const DAILY_MODEL_COOLDOWN_MS = 30 * 60 * 1000;
+const PREFIX_TTL_MS = 10 * 60 * 1000;
 const MAX_PREFIX_CONVS_PER_ACCOUNT = 20;
+const DEFAULT_MAX_REUSE_TURNS = 8;
+const DEFAULT_MAX_REUSE_CHARS = 160_000;
+const COMPACT_CONTEXT_THRESHOLD_CHARS = 180_000;
+const COMPACT_OLD_TOOL_OUTPUT_CHARS = 12_000;
 const KEEPALIVE_MS = 8 * 1000;
-const SSE_INITIAL_FLUSH_MS = 2200;
+const SSE_POST_RPC_START_FLUSH_MS = 12_000;
+const SSE_NON_RPC_PROVIDER_FLUSH_MS = 25_000;
 const DEFAULT_MAX_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.AI_AISTUDIO_MAX_SLOTS || 4)));
 
 const AISTUDIO_ALIASES = new Set([
@@ -40,6 +46,20 @@ const AISTUDIO_ALIASES = new Set([
   "flash-lite",
   "pro",
 ]);
+
+const DAILY_QUOTA_AUTO_FALLBACK_MAP = {
+  "gemini-4-neon": ["aistudio/helium", "aistudio/gemini-3.1-pro-preview", "aistudio/carbon", "aistudio/gemini-3.8-flash"],
+  "gemini-4-carbon": ["aistudio/gemini-3.1-pro-preview", "aistudio/helium", "aistudio/neon", "aistudio/gemini-3.8-flash"],
+  "gemini-helium": ["aistudio/gemini-3.8-flash", "aistudio/gemini-3.1-pro-preview", "aistudio/neon"],
+  default: ["aistudio/helium", "aistudio/gemini-3.1-pro-preview", "aistudio/gemini-3.8-flash"],
+};
+
+function isDailyQuotaError(errOrMsg) {
+  if (!errOrMsg) return false;
+  if (typeof errOrMsg === "object" && (errOrMsg.dailyQuota || errOrMsg.daily_quota)) return true;
+  const msg = typeof errOrMsg === "string" ? errOrMsg : errOrMsg.message || errOrMsg.error || "";
+  return /per[\s_-]*day|requests_per_model_per_user|per_day/i.test(String(msg));
+}
 
 const STATIC_GEMINI_MODELS = ["gemini/carbon", "gemini/neon", "gemini/helium", "gemini/auto"];
 const STATIC_CHATGPT_MODELS = ["chatgpt/gpt-6.2", "chatgpt/gpt-6", "chatgpt/gpt-5.6-sol"];
@@ -98,17 +118,27 @@ function createOpenAIConfigStore(userDataDir) {
       enabled: true,
       autostart: false,
       fallback: "",
+      auto_model_fallback: true,
       max_concurrency_per_account: DEFAULT_MAX_CONCURRENCY,
+      reuse_chat: true,
+      max_reuse_turns: DEFAULT_MAX_REUSE_TURNS,
+      max_reuse_chars: DEFAULT_MAX_REUSE_CHARS,
     };
     try {
       if (fs.existsSync(configPath)) {
         const parsed = JSON.parse(fs.readFileSync(configPath, "utf-8"));
         const mc = Number(parsed.max_concurrency_per_account);
+        const mrt = Number(parsed.max_reuse_turns);
+        const mrc = Number(parsed.max_reuse_chars);
         cachedConfig = {
           ...def,
           ...parsed,
           enabled: parsed.enabled !== false,
+          auto_model_fallback: parsed.auto_model_fallback !== false,
+          reuse_chat: parsed.reuse_chat !== false,
           max_concurrency_per_account: Number.isFinite(mc) && mc >= 1 ? Math.min(8, Math.floor(mc)) : def.max_concurrency_per_account,
+          max_reuse_turns: Number.isFinite(mrt) && mrt >= 2 ? Math.min(40, Math.floor(mrt)) : def.max_reuse_turns,
+          max_reuse_chars: Number.isFinite(mrc) && mrc >= 10_000 ? Math.min(1_000_000, Math.floor(mrc)) : def.max_reuse_chars,
         };
         return { ...cachedConfig };
       }
@@ -123,9 +153,19 @@ function createOpenAIConfigStore(userDataDir) {
     if (typeof patch.enabled === "boolean") next.enabled = patch.enabled;
     if (typeof patch.autostart === "boolean") next.autostart = patch.autostart;
     if (typeof patch.fallback === "string") next.fallback = patch.fallback.trim();
+    if (typeof patch.auto_model_fallback === "boolean") next.auto_model_fallback = patch.auto_model_fallback;
+    if (typeof patch.reuse_chat === "boolean") next.reuse_chat = patch.reuse_chat;
     if (patch.max_concurrency_per_account !== undefined) {
       const mc = Number(patch.max_concurrency_per_account);
       if (Number.isFinite(mc) && mc >= 1) next.max_concurrency_per_account = Math.min(8, Math.floor(mc));
+    }
+    if (patch.max_reuse_turns !== undefined) {
+      const mrt = Number(patch.max_reuse_turns);
+      if (Number.isFinite(mrt) && mrt >= 2) next.max_reuse_turns = Math.min(40, Math.floor(mrt));
+    }
+    if (patch.max_reuse_chars !== undefined) {
+      const mrc = Number(patch.max_reuse_chars);
+      if (Number.isFinite(mrc) && mrc >= 10_000) next.max_reuse_chars = Math.min(1_000_000, Math.floor(mrc));
     }
     fs.writeFileSync(configPath, JSON.stringify(next, null, 2), { encoding: "utf-8", mode: 0o600 });
     cachedConfig = next;
@@ -151,7 +191,7 @@ function openaiBaseHeaders(extra = {}) {
     "openai-version": "2020-10-01",
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Expose-Headers":
-      "x-request-id, x-aiws-provider, x-aiws-account, x-aiws-reused, x-aiws-slot, retry-after",
+      "x-request-id, x-aiws-provider, x-aiws-account, x-aiws-model-used, x-aiws-fallback-reason, x-aiws-reused, x-aiws-slot, retry-after",
     ...extra,
   };
 }
@@ -464,7 +504,13 @@ function buildResponseFormatPrompt(responseFormat) {
   return "";
 }
 
-function formatSingleTurn(turn) {
+function formatSingleTurn(turn, { compactToolBody = false } = {}) {
+  let bodyText = turn.text;
+  if (compactToolBody && turn.role === "tool" && bodyText.length > COMPACT_OLD_TOOL_OUTPUT_CHARS) {
+    const head = bodyText.slice(0, 4000);
+    const tail = bodyText.slice(-2000);
+    bodyText = `${head}\n...[middle ${bodyText.length - 6000} chars compacted on context rotation]...\n${tail}`;
+  }
   if (turn.role === "tool") {
     const attrs = [
       turn.tool_call_id ? `id="${turn.tool_call_id}"` : "",
@@ -472,7 +518,7 @@ function formatSingleTurn(turn) {
     ]
       .filter(Boolean)
       .join(" ");
-    return `<tool_result${attrs ? " " + attrs : ""}>\n${turn.text}\n</tool_result>`;
+    return `<tool_result${attrs ? " " + attrs : ""}>\n${bodyText}\n</tool_result>`;
   }
   if (turn.role === "assistant" && turn.tool_calls && turn.tool_calls.length) {
     const calls = turn.tool_calls
@@ -487,9 +533,9 @@ function formatSingleTurn(turn) {
         return `<tool_call>${JSON.stringify({ name: fn.name || "", arguments: args ?? {} })}</tool_call>`;
       })
       .join("\n");
-    return [turn.text, calls].filter(Boolean).join("\n");
+    return [bodyText, calls].filter(Boolean).join("\n");
   }
-  return turn.text;
+  return bodyText;
 }
 
 function formatTurnsForPrompt(turns, isDelta = false) {
@@ -500,10 +546,13 @@ function formatTurnsForPrompt(turns, isDelta = false) {
     if (turns.length === 1 && turns[0].role === "user") return turns[0].text;
     return turns.map((t) => formatSingleTurn(t)).join("\n\n");
   }
+  const totalRawChars = turns.reduce((sum, t) => sum + (t.text ? t.text.length : 0), 0);
+  const shouldCompactOldTools = totalRawChars > COMPACT_CONTEXT_THRESHOLD_CHARS && turns.length > 6;
+  const recentProtectedStart = Math.max(0, turns.length - 6);
   return turns
-    .map((t) => {
+    .map((t, idx) => {
       const label = t.role === "assistant" ? "Assistant" : t.role === "tool" ? "Tool" : "User";
-      return `[${label}]\n${formatSingleTurn(t)}`;
+      return `[${label}]\n${formatSingleTurn(t, { compactToolBody: shouldCompactOldTools && idx < recentProtectedStart })}`;
     })
     .join("\n\n");
 }
@@ -991,25 +1040,100 @@ function createStreamingOutputController({
 
 // ------------------------------------------------------------------ Main Router Factory
 
-function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, onConfigChanged = () => {} }) {
+function parseFallbackSpecs(fallbackRaw, primarySpec) {
+  const out = [];
+  const seen = new Set();
+  for (const rawItem of String(fallbackRaw || "").split(",")) {
+    const item = rawItem.trim();
+    if (!item) continue;
+    const low = item.toLowerCase();
+    if (["gemini", "chatgpt", "aistudio"].includes(low)) {
+      if (low === primarySpec.provider) continue;
+      const key = `${low}:`;
+      if (!seen.has(key)) {
+        seen.add(key);
+        out.push({ provider: low, model: "", normalizedModel: "", effort: primarySpec.effort });
+      }
+      continue;
+    }
+    const fbSpec = parseModelSpec(item, primarySpec.effort);
+    if (!["gemini", "chatgpt", "aistudio"].includes(fbSpec.provider)) continue;
+    if (fbSpec.provider === primarySpec.provider && fbSpec.normalizedModel === primarySpec.normalizedModel) continue;
+    const key = `${fbSpec.provider}:${fbSpec.normalizedModel}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      out.push({
+        provider: fbSpec.provider,
+        model: fbSpec.model,
+        normalizedModel: fbSpec.normalizedModel,
+        effort: fbSpec.effort || primarySpec.effort,
+      });
+    }
+  }
+  return out;
+}
+
+function createOpenAIRouter({
+  userDataDir,
+  pool,
+  registry,
+  readJsonBody,
+  port,
+  onConfigChanged = () => {},
+  reuseQuotaResetDelayMs = 2000,
+  quotaBackoffMs = null,
+}) {
   const store = createOpenAIConfigStore(userDataDir);
   store.ensureKey();
 
-  const cooldownUntil = new Map(); // accountName -> epochMs
+  const cooldownUntil = new Map(); // `${accountName}:${modelKey}` -> epochMs
+  const dailyExhaustedUntil = new Map(); // `${accountName}:${modelKey}` -> epochMs (Google per-day per-model quota cap)
   const inFlight = new Map(); // accountName -> active request count
   // Multi-conversation LRU prefix cache per account:
-  // accountName -> Map<convKey, { convKey, chatUrl, navGen, slotId, modelId, effort, systemHash, turnHashes, updatedAt }>
+  // accountName -> Map<convKey, { convKey, chatUrl, navGen, slotId, modelId, effort, systemHash, sessionScope, turnHashes, chatTurnsCount, approxChars, updatedAt }>
   const prefixCache = new Map();
 
-  function isCoolingDown(accountName) {
-    const until = cooldownUntil.get(accountName) || 0;
-    if (until > Date.now()) return true;
-    if (until) cooldownUntil.delete(accountName);
+  function cooldownKey(accountName, modelId = "*") {
+    return `${accountName}:${modelId || "*"}`;
+  }
+
+  function isDailyExhausted(accountName, modelId) {
+    if (!modelId) return false;
+    const k = cooldownKey(accountName, modelId);
+    const u = dailyExhaustedUntil.get(k) || 0;
+    if (u > Date.now()) return true;
+    if (u) dailyExhaustedUntil.delete(k);
     return false;
   }
 
-  function markCooldown(accountName, ms = COOLDOWN_MS) {
-    cooldownUntil.set(accountName, Date.now() + ms);
+  function markDailyExhausted(accountName, modelId, ms = DAILY_MODEL_COOLDOWN_MS) {
+    if (!modelId) return;
+    dailyExhaustedUntil.set(cooldownKey(accountName, modelId), Date.now() + ms);
+    cooldownUntil.set(cooldownKey(accountName, modelId), Date.now() + ms);
+  }
+
+  function getCooldownUntil(accountName, modelId = "*") {
+    const now = Date.now();
+    const kModel = cooldownKey(accountName, modelId);
+    const kWild = cooldownKey(accountName, "*");
+    const uModel = cooldownUntil.get(kModel) || 0;
+    const uWild = cooldownUntil.get(kWild) || 0;
+    if (uModel && uModel <= now) cooldownUntil.delete(kModel);
+    if (uWild && uWild <= now) cooldownUntil.delete(kWild);
+    return Math.max(uModel > now ? uModel : 0, uWild > now ? uWild : 0);
+  }
+
+  function isCoolingDown(accountName, modelId = "*") {
+    return getCooldownUntil(accountName, modelId) > Date.now();
+  }
+
+  function markCooldown(accountName, ms = MODEL_COOLDOWN_MS, modelId = "*") {
+    cooldownUntil.set(cooldownKey(accountName, modelId), Date.now() + ms);
+  }
+
+  function clearCooldowns() {
+    cooldownUntil.clear();
+    dailyExhaustedUntil.clear();
   }
 
   function getGoogleAccounts() {
@@ -1048,8 +1172,18 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
   /**
    * Find the best (longest prefix) matching conversation among all active conversations cached on `accountName`.
+   * Automatically rotates out conversations that have reached `maxReuseTurns` or `maxReuseChars` so calls
+   * never pile infinitely into 1 giant AI Studio chat tab!
    */
-  function findPrefixMatch(accountName, modelId, effort, systemHash, turns) {
+  function findPrefixMatch(
+    accountName,
+    modelId,
+    effort,
+    systemHash,
+    turns,
+    { reuseChat = true, maxReuseTurns = DEFAULT_MAX_REUSE_TURNS, maxReuseChars = DEFAULT_MAX_REUSE_CHARS, sessionScope = "" } = {}
+  ) {
+    if (!reuseChat) return null;
     const map = prefixCache.get(accountName);
     if (!map || map.size === 0) return null;
     const now = Date.now();
@@ -1068,6 +1202,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       if (entry.modelId !== modelId || entry.effort !== effort || entry.systemHash !== systemHash) {
         continue;
       }
+      // Isolate distinct agent session scopes (prompt_cache_key / x-session-id) so separate runs never merge into 1 chat
+      if ((entry.sessionScope || "") !== (sessionScope || "")) {
+        continue;
+      }
       const k = entry.turnHashes.length;
       if (k === 0 || turns.length <= k) continue;
 
@@ -1080,6 +1218,17 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       }
       if (!matches) continue;
 
+      // Bounded context rotation: once this AI Studio chat tab reaches maxReuseTurns or maxReuseChars,
+      // evict it from prefixCache so this turn rotates cleanly into a brand-new `new_chat`!
+      const deltaTurns = turns.slice(k);
+      const deltaChars = deltaTurns.reduce((s, t) => s + (t.text ? t.text.length : 0), 0);
+      const tabTurns = entry.chatTurnsCount || k;
+      const tabChars = (entry.approxChars || 0) + deltaChars;
+      if (tabTurns >= maxReuseTurns || tabChars >= maxReuseChars) {
+        map.delete(convKey);
+        continue;
+      }
+
       if (
         !best ||
         k > best.matchedLen ||
@@ -1091,8 +1240,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           chatUrl: entry.chatUrl || "",
           navGen: isLive ? entry.navGen || 0 : 0,
           slotId: entry.slotId ?? null,
-          deltaTurns: turns.slice(k),
+          deltaTurns,
           matchedLen: k,
+          chatTurnsCount: tabTurns,
+          approxChars: entry.approxChars || 0,
           isLive,
           updatedAt: entry.updatedAt,
         };
@@ -1113,9 +1264,24 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
   function savePrefixEntry(
     accountName,
-    { convKey = "", chatUrl = "", navGen = 0, slotId = null, modelId, effort, systemHash, turns, assistantText, assistantToolCalls }
+    {
+      convKey = "",
+      chatUrl = "",
+      navGen = 0,
+      slotId = null,
+      modelId,
+      effort,
+      systemHash,
+      sessionScope = "",
+      turns,
+      assistantText,
+      assistantToolCalls,
+      chatTurnsCount = 2,
+      approxChars = 0,
+      reuseChat = true,
+    }
   ) {
-    if (!chatUrl && !navGen) return null;
+    if (!reuseChat || (!chatUrl && !navGen)) return null;
     const map = getAccountPrefixMap(accountName);
     const key = convKey || `conv_${crypto.randomBytes(8).toString("hex")}`;
     const assistantTurnHash = sha256(
@@ -1137,7 +1303,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       modelId,
       effort,
       systemHash,
+      sessionScope,
       turnHashes: [...turns.map((t) => t.hash), assistantTurnHash],
+      chatTurnsCount,
+      approxChars,
       updatedAt: Date.now(),
     });
     while (map.size > MAX_PREFIX_CONVS_PER_ACCOUNT) {
@@ -1148,17 +1317,21 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     return key;
   }
 
-  function pickAccountOrder(requestedAccount, modelId, effort, systemHash, turns, maxConcurrency) {
+  function pickAccountOrder(requestedAccount, modelId, effort, systemHash, turns, maxConcurrency, reuseOpts = {}) {
     if (requestedAccount) return [requestedAccount];
     const all = getGoogleAccounts();
     if (!all.length) return ["main"];
 
-    const active = all.filter((a) => !isCoolingDown(a));
-    if (!active.length) return [];
+    const active = all.filter((a) => !isCoolingDown(a, modelId));
+    if (!active.length) {
+      // Soft cooldown: NEVER return [] and deadlock all accounts (especially single-account `main` setups)!
+      // Try cooling accounts ordered by earliest cooldown expiry so transient 429s self-heal on the very next call.
+      return [...all].sort((a, b) => getCooldownUntil(a, modelId) - getCooldownUntil(b, modelId));
+    }
 
     // 1. Prefer an account with available parallel slot capacity that has a prefix-reuse hit
     const reuseWinner = active.find(
-      (a) => (inFlight.get(a) || 0) < maxConcurrency && findPrefixMatch(a, modelId, effort, systemHash, turns)
+      (a) => (inFlight.get(a) || 0) < maxConcurrency && findPrefixMatch(a, modelId, effort, systemHash, turns, reuseOpts)
     );
     const rest = active
       .filter((a) => a !== reuseWinner)
@@ -1209,9 +1382,9 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     let code = rawCode || "UPSTREAM_ERROR";
     if (timedOut || /timed out|timeout/i.test(code)) code = "TIMEOUT";
     else if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED|quota|rate limit/i.test(errMsg)) code = "QUOTA_EXHAUSTED";
-    else if (code === "AUTH_REQUIRED" || /AUTH_REQUIRED|sign-in|HTTP 401|HTTP 403/i.test(errMsg)) code = "AUTH_REQUIRED";
     else if (code === "AISTUDIO_PERMISSION_DENIED" || /does not have permission/i.test(errMsg)) code = "PERMISSION_DENIED";
-    return Object.assign(new Error(errMsg), { code });
+    else if (code === "AUTH_REQUIRED" || /AUTH_REQUIRED|sign-in|HTTP 401\b/i.test(errMsg)) code = "AUTH_REQUIRED";
+    return Object.assign(new Error(errMsg), { code, dailyQuota: Boolean(r?.daily_quota) || isDailyQuotaError(errMsg) });
   }
 
   async function executeOnProvider({
@@ -1229,8 +1402,11 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     deltaFiles,
     timeoutSec,
     maxConcurrency,
+    allowQuotaBackoff = false,
     onLateChatUrl,
     onStream,
+    onRpcStart,
+    onRetryBeforeStream,
     signal,
   }) {
     if (provider === "aistudio") {
@@ -1245,6 +1421,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
               }
             : null;
         let r;
+        let reuseQuotaFailed = false;
         try {
           r = await mgr.runTask({
             prompt: deltaPrompt,
@@ -1256,23 +1433,48 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
             files: deltaFiles,
             timeout_sec: timeoutSec,
             retries: 1,
+            quota_backoff: false,
             max_slots: maxConcurrency,
             onLateChatUrl,
             onStream: reuseStream,
+            onRpcStart,
+            onRetryBeforeStream,
             signal,
           });
         } catch (err) {
           deletePrefixEntry(mgr.accountName, reuseConvKey);
           if (streamedInReuse || signal?.aborted) throw err;
-          if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(String(err.code || err.message || ""))) throw err;
-          r = null;
+          const isQuota = /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED/i.test(String(err?.code || err?.message || ""));
+          if (isQuota && isDailyQuotaError(err)) {
+            throw err;
+          }
+          if (isQuota && allowQuotaBackoff) {
+            // Single-account / last-candidate recovery: drop bloated/poisoned chat tab and retry once on a fresh new_chat!
+            reuseQuotaFailed = true;
+            r = null;
+          } else if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(String(err.code || err.message || ""))) {
+            throw err;
+          } else {
+            r = null;
+          }
         }
         if (r && r.ok !== false && r.text) return { ...r, reused: true, account: mgr.accountName };
         if (r && r.ok === false) {
           deletePrefixEntry(mgr.accountName, reuseConvKey);
           const classified = classifyErrorFromResult(r);
-          if (streamedInReuse || signal?.aborted || /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(classified.code)) {
+          if (classified.code === "QUOTA_EXHAUSTED" && classified.dailyQuota) {
             throw classified;
+          }
+          if (!streamedInReuse && !signal?.aborted && classified.code === "QUOTA_EXHAUSTED" && allowQuotaBackoff) {
+            reuseQuotaFailed = true;
+          } else if (streamedInReuse || signal?.aborted || /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(classified.code)) {
+            throw classified;
+          }
+        }
+        if (reuseQuotaFailed && !signal?.aborted) {
+          onRetryBeforeStream?.({ reason: "REUSE_QUOTA_ROTATE_NEW_CHAT" });
+          if (reuseQuotaResetDelayMs > 0) {
+            await new Promise((res) => setTimeout(res, reuseQuotaResetDelayMs));
           }
         }
       }
@@ -1284,9 +1486,13 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         files: allFiles,
         timeout_sec: timeoutSec,
         retries: 2,
+        quota_backoff: allowQuotaBackoff,
+        ...(quotaBackoffMs ? { quota_backoff_ms: quotaBackoffMs } : {}),
         max_slots: maxConcurrency,
         onLateChatUrl,
         onStream,
+        onRpcStart,
+        onRetryBeforeStream,
         signal,
       });
       return { ...r, reused: false, account: mgr.accountName };
@@ -1373,11 +1579,20 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
 
     const cfg = store.getConfig();
     const maxConcurrency = cfg.max_concurrency_per_account || DEFAULT_MAX_CONCURRENCY;
+    const headerReuse = req.headers["x-ai-reuse"];
+    const reuseOpts = {
+      reuseChat:
+        headerReuse !== undefined
+          ? !/^(false|0|off|no)$/i.test(String(headerReuse).trim())
+          : cfg.reuse_chat !== false,
+      maxReuseTurns: cfg.max_reuse_turns || DEFAULT_MAX_REUSE_TURNS,
+      maxReuseChars: cfg.max_reuse_chars || DEFAULT_MAX_REUSE_CHARS,
+      sessionScope: String(
+        body.prompt_cache_key || req.headers["x-session-id"] || req.headers["x-session-affinity"] || body.user || ""
+      ).trim(),
+    };
     const fallbackRaw = String(req.headers["x-ai-fallback"] || cfg.fallback || "");
-    const fallbackChain = fallbackRaw
-      .split(",")
-      .map((x) => x.trim().toLowerCase())
-      .filter((x) => ["gemini", "chatgpt", "aistudio"].includes(x) && x !== spec.provider);
+    const fallbackChain = parseFallbackSpecs(fallbackRaw, spec);
 
     const abortController = new AbortController();
     let clientAborted = false;
@@ -1456,17 +1671,26 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       });
     }
 
-    const scheduleSse = (headers = {}) => {
+    const cancelPendingSseFlush = () => {
+      if (sseDelayTimer) {
+        clearTimeout(sseDelayTimer);
+        sseDelayTimer = null;
+      }
+    };
+
+    const scheduleSseAfterRpcStart = (headers = {}, delayMs = SSE_POST_RPC_START_FLUSH_MS) => {
       pendingSseHeaders = { ...pendingSseHeaders, ...headers };
-      if (!isStream || sseStarted || sseDelayTimer || clientAborted) return;
-      // Flush HTTP 200 + opening `role: "assistant"` JSON chunk after 2.2s if first token hasn't already flushed it,
-      // while allowing <2.2s upstream 429/401 errors to return real HTTP status codes for SDK retry loops.
+      if (!isStream || sseStarted || clientAborted) return;
+      cancelPendingSseFlush();
+      // Only flush an empty opening SSE chunk if GenerateContent RPC has ALREADY started and been running
+      // for >12s without erroring or emitting tokens. Cold page load (~4-5s) and any 429/retry backoff
+      // happen BEFORE HTTP 200 headers are committed, so final 429s return real HTTP 429 for Pi/SDK retry!
       sseDelayTimer = setTimeout(() => {
         sseDelayTimer = null;
         if (!clientAborted && !res.writableEnded) {
           streamCtrl.ensureRoleChunk();
         }
-      }, SSE_INITIAL_FLUSH_MS);
+      }, delayMs);
     };
 
     let lateChatUrl = "";
@@ -1487,30 +1711,31 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     try {
       let result = null;
       let usedProvider = spec.provider;
+      let usedModel = spec.normalizedModel || spec.model;
+      let usedEffort = spec.effort;
       let usedAccount = spec.account || "main";
-      let matchedConvKey = "";
+      let matchedMatch = null;
+      let fallbackReason = "";
+      let hitDailyModelQuota = false;
       let lastErr = null;
 
       if (spec.provider === "aistudio") {
-        const candidates = pickAccountOrder(spec.account, spec.normalizedModel, spec.effort, systemHash, turns, maxConcurrency);
-        if (!candidates.length) {
-          lastErr = Object.assign(new Error("All Google AI Studio accounts are in quota cooldown (15 min)"), {
-            status: 429,
-            code: "QUOTA_EXHAUSTED",
-          });
-        } else {
-          const firstMatch = findPrefixMatch(candidates[0], spec.normalizedModel, spec.effort, systemHash, turns);
-          if (isStream) {
-            scheduleSse({
-              "x-aiws-provider": "aistudio",
-              "x-aiws-account": candidates[0],
-              "x-aiws-reused": firstMatch ? "true" : "false",
-            });
-          }
+        const allCandidates = pickAccountOrder(spec.account, spec.normalizedModel, spec.effort, systemHash, turns, maxConcurrency, reuseOpts);
+        const nonDailyCandidates =
+          cfg.auto_model_fallback !== false ? allCandidates.filter((a) => !isDailyExhausted(a, spec.normalizedModel)) : allCandidates;
 
-          for (const acc of candidates) {
+        if (nonDailyCandidates.length === 0 && allCandidates.length > 0 && cfg.auto_model_fallback !== false) {
+          // Every account already hit Google's daily per-model quota on this model within the last 30m:
+          // skip wasting an RPC on the exhausted model and immediately auto-route to sibling Tier-2 models!
+          hitDailyModelQuota = true;
+          fallbackReason = "daily_model_quota_cached";
+          usedAccount = allCandidates[0];
+        } else {
+          for (let idx = 0; idx < nonDailyCandidates.length; idx++) {
+            const acc = nonDailyCandidates[idx];
+            const isLastCandidate = idx === nonDailyCandidates.length - 1;
             if (clientAborted) return;
-            const match = findPrefixMatch(acc, spec.normalizedModel, spec.effort, systemHash, turns);
+            const match = findPrefixMatch(acc, spec.normalizedModel, spec.effort, systemHash, turns, reuseOpts);
             const rawDelta = match ? formatTurnsForPrompt(match.deltaTurns, true) : "";
             const deltaPrompt = rawDelta && toolDirective ? `${rawDelta}\n\n${toolDirective}` : rawDelta;
             const deltaFiles = match ? match.deltaTurns.flatMap((t) => t.files || []) : [];
@@ -1529,6 +1754,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                   streamCtrl.onUpstreamDelta(delta);
                 }
               : null;
+            const onRpcStart = isStream
+              ? () => scheduleSseAfterRpcStart({ "x-aiws-provider": "aistudio", "x-aiws-account": acc })
+              : null;
+            const onRetryBeforeStream = isStream ? () => cancelPendingSseFlush() : null;
 
             inFlight.set(acc, (inFlight.get(acc) || 0) + 1);
             try {
@@ -1547,24 +1776,36 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
                 deltaFiles,
                 timeoutSec,
                 maxConcurrency,
+                allowQuotaBackoff: isLastCandidate && fallbackChain.length === 0,
                 onLateChatUrl,
                 onStream,
+                onRpcStart,
+                onRetryBeforeStream,
                 signal: abortController.signal,
               });
               if (r && r.ok !== false && r.text) {
                 result = r;
                 usedProvider = "aistudio";
+                usedModel = spec.normalizedModel || spec.model;
+                usedEffort = spec.effort;
                 usedAccount = r.account || acc;
-                matchedConvKey = r.reused && match ? match.convKey : "";
+                matchedMatch = r.reused && match ? match : null;
                 break;
               }
               throw classifyErrorFromResult(r);
             } catch (err) {
+              cancelPendingSseFlush();
               lastErr = err;
               if (clientAborted) return;
               const code = String(err?.code || "");
               if (code === "QUOTA_EXHAUSTED" || /QUOTA_EXHAUSTED|429|RESOURCE_EXHAUSTED/i.test(err?.message || "")) {
-                markCooldown(acc);
+                if (isDailyQuotaError(err)) {
+                  markDailyExhausted(acc, spec.normalizedModel);
+                  hitDailyModelQuota = true;
+                  fallbackReason = "daily_model_quota";
+                } else {
+                  markCooldown(acc, MODEL_COOLDOWN_MS, spec.normalizedModel);
+                }
                 if (!tokensEmittedOnAcc) continue;
               }
               break;
@@ -1575,7 +1816,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         }
       } else {
         if (isStream) {
-          scheduleSse({ "x-aiws-provider": spec.provider, "x-aiws-account": spec.account || "main", "x-aiws-reused": "false" });
+          scheduleSseAfterRpcStart(
+            { "x-aiws-provider": spec.provider, "x-aiws-account": spec.account || "main", "x-aiws-reused": "false" },
+            SSE_NON_RPC_PROVIDER_FLUSH_MS
+          );
         }
         try {
           const r = await executeOnProvider({
@@ -1598,50 +1842,106 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           if (r && r.ok !== false && r.text) {
             result = r;
             usedProvider = spec.provider;
+            usedModel = spec.normalizedModel || spec.model;
+            usedEffort = spec.effort;
             usedAccount = r.account || spec.account || "main";
           } else {
             lastErr = classifyErrorFromResult(r, `${spec.provider} returned empty response`);
           }
         } catch (err) {
+          cancelPendingSseFlush();
           lastErr = err;
         }
       }
 
-      // Optional cross-provider fallback (only if no tokens were already streamed)
-      const alreadyStreamedContent = Boolean(streamCtrl && streamCtrl.getEmittedContent());
-      if (!result && !clientAborted && !alreadyStreamedContent && fallbackChain.length) {
-        if (isStream && !sseStarted) {
-          scheduleSse({ "x-aiws-provider": fallbackChain[0], "x-aiws-account": "main", "x-aiws-reused": "false" });
+      // Build effective fallback chain: explicit fallbackChain + automatic sibling Tier-2 model failover on daily per-model quota exhaustion
+      const effectiveFallbacks = [...fallbackChain];
+      if (!result && hitDailyModelQuota && cfg.auto_model_fallback !== false && spec.provider === "aistudio") {
+        const autoRaw = (DAILY_QUOTA_AUTO_FALLBACK_MAP[spec.normalizedModel] || DAILY_QUOTA_AUTO_FALLBACK_MAP.default).join(",");
+        for (const autoFb of parseFallbackSpecs(autoRaw, spec)) {
+          if (!effectiveFallbacks.some((x) => x.provider === autoFb.provider && x.normalizedModel === autoFb.normalizedModel)) {
+            effectiveFallbacks.push(autoFb);
+          }
         }
-        for (const fbProvider of fallbackChain) {
+      }
+
+      // Optional cross-provider / cross-model fallback (only if no tokens were already streamed)
+      const alreadyStreamedContent = Boolean(streamCtrl && (streamCtrl.hasEmittedAnything() || streamCtrl.getEmittedContent()));
+      if (!result && !clientAborted && !alreadyStreamedContent && effectiveFallbacks.length) {
+        for (let fbIdx = 0; fbIdx < effectiveFallbacks.length; fbIdx++) {
+          const fb = effectiveFallbacks[fbIdx];
+          const isLastFallback = fbIdx === effectiveFallbacks.length - 1;
+          const fbAcc = spec.account || usedAccount || "main";
+          const fbEffort = fb.effort || spec.effort;
           if (clientAborted) return;
+          if (fb.provider === "aistudio" && fb.normalizedModel && isDailyExhausted(fbAcc, fb.normalizedModel)) {
+            continue;
+          }
+          const fbMatch =
+            fb.provider === "aistudio" && fb.normalizedModel
+              ? findPrefixMatch(fbAcc, fb.normalizedModel, fbEffort, systemHash, turns, reuseOpts)
+              : null;
+          const fbRawDelta = fbMatch ? formatTurnsForPrompt(fbMatch.deltaTurns, true) : "";
+          const fbDeltaPrompt = fbRawDelta && toolDirective ? `${fbRawDelta}\n\n${toolDirective}` : fbRawDelta;
+          const fbDeltaFiles = fbMatch ? fbMatch.deltaTurns.flatMap((t) => t.files || []) : [];
+
+          if (isStream && !sseStarted && fb.provider !== "aistudio") {
+            scheduleSseAfterRpcStart(
+              { "x-aiws-provider": fb.provider, "x-aiws-account": fbAcc, "x-aiws-reused": "false" },
+              SSE_NON_RPC_PROVIDER_FLUSH_MS
+            );
+          }
+          inFlight.set(fbAcc, (inFlight.get(fbAcc) || 0) + 1);
           try {
             const r = await executeOnProvider({
-              provider: fbProvider,
-              account: "",
-              model: "",
-              effort: spec.effort,
+              provider: fb.provider,
+              account: spec.account || "",
+              model: fb.model,
+              effort: fbEffort,
               systemPrompt,
               fullPrompt,
-              deltaPrompt: "",
-              reuseConvKey: "",
-              reuseChatUrl: "",
-              reuseNavGen: 0,
+              deltaPrompt: fbDeltaPrompt,
+              reuseConvKey: fbMatch ? fbMatch.convKey : "",
+              reuseChatUrl: fbMatch ? fbMatch.chatUrl : "",
+              reuseNavGen: fbMatch ? fbMatch.navGen : 0,
               allFiles,
-              deltaFiles: [],
+              deltaFiles: fbDeltaFiles,
               timeoutSec,
               maxConcurrency,
-              onStream: isStream && fbProvider === "aistudio" ? (d) => streamCtrl.onUpstreamDelta(d) : null,
+              allowQuotaBackoff: fb.provider === "aistudio" && isLastFallback,
+              onLateChatUrl,
+              onStream: isStream && fb.provider === "aistudio" ? (d) => streamCtrl.onUpstreamDelta(d) : null,
+              onRpcStart:
+                isStream && fb.provider === "aistudio"
+                  ? () =>
+                      scheduleSseAfterRpcStart({
+                        "x-aiws-provider": "aistudio",
+                        "x-aiws-account": fbAcc,
+                        "x-aiws-model-used": `aistudio/${fb.normalizedModel || fb.model}`,
+                        "x-aiws-reused": fbMatch ? "true" : "false",
+                      })
+                  : null,
+              onRetryBeforeStream: isStream ? () => cancelPendingSseFlush() : null,
               signal: abortController.signal,
             });
             if (r && r.ok !== false && r.text) {
               result = r;
-              usedProvider = fbProvider;
-              usedAccount = r.account || "main";
+              usedProvider = fb.provider;
+              usedModel = fb.normalizedModel || fb.model || usedModel;
+              usedEffort = fbEffort;
+              usedAccount = r.account || fbAcc;
+              matchedMatch = r.reused && fbMatch ? fbMatch : null;
+              if (!fallbackReason) fallbackReason = "explicit_fallback";
               break;
             }
           } catch (err) {
+            cancelPendingSseFlush();
+            if (fb.provider === "aistudio" && fb.normalizedModel && isDailyQuotaError(err)) {
+              markDailyExhausted(fbAcc, fb.normalizedModel);
+            }
             lastErr = err;
+          } finally {
+            inFlight.set(fbAcc, Math.max(0, (inFlight.get(fbAcc) || 1) - 1));
           }
         }
       }
@@ -1693,34 +1993,46 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         finalContent = cleanJsonOutput(finalContent, responseFormat);
       }
 
-      // Save multi-conversation prefix cache entry without clobbering sibling conversations on the same account!
+      // Save multi-conversation prefix cache entry (with bounded tab turn/char counters) without clobbering sibling conversations!
       if (usedProvider === "aistudio") {
         const effectiveUrl = result.chat_url || lateChatUrl || "";
         const navGen = Number(result.nav_gen || 0);
+        const assistantLen = (finalContent ? finalContent.length : 0) + JSON.stringify(parsedToolCalls || []).length;
+        const nextTabTurns = result.reused && matchedMatch ? matchedMatch.chatTurnsCount + matchedMatch.deltaTurns.length + 1 : 2;
+        const nextApproxChars =
+          result.reused && matchedMatch
+            ? matchedMatch.approxChars + matchedMatch.deltaTurns.reduce((s, t) => s + (t.text ? t.text.length : 0), 0) + assistantLen
+            : systemPrompt.length + fullPrompt.length + assistantLen;
         savedPrefixAccount = usedAccount;
         savedNavGen = navGen;
         savedPrefixConvKey =
           savePrefixEntry(usedAccount, {
-            convKey: matchedConvKey,
+            convKey: matchedMatch ? matchedMatch.convKey : "",
             chatUrl: effectiveUrl,
             navGen,
             slotId: result.slot_id ?? null,
-            modelId: spec.normalizedModel,
-            effort: spec.effort,
+            modelId: usedModel,
+            effort: usedEffort,
             systemHash,
+            sessionScope: reuseOpts.sessionScope,
             turns,
             assistantText: finalContent,
             assistantToolCalls: parsedToolCalls,
+            chatTurnsCount: nextTabTurns,
+            approxChars: nextApproxChars,
+            reuseChat: reuseOpts.reuseChat,
           }) || "";
       }
 
       const finish_reason = parsedToolCalls.length ? "tool_calls" : "stop";
       const usage = mapUsage(result.usage);
-      const modelOut = body.model || `${usedProvider}/${spec.normalizedModel || spec.model}`;
+      const modelOut = body.model || `${usedProvider}/${usedModel}`;
       const thoughts = result.thoughts ? String(result.thoughts) : "";
       const respHeaders = {
         "x-aiws-provider": usedProvider,
         "x-aiws-account": usedAccount,
+        "x-aiws-model-used": `${usedProvider}/${usedModel}`,
+        ...(fallbackReason ? { "x-aiws-fallback-reason": fallbackReason } : {}),
         "x-aiws-reused": result.reused ? "true" : "false",
         ...(result.slot_id !== undefined && result.slot_id !== null ? { "x-aiws-slot": String(result.slot_id) } : {}),
       };
@@ -1779,7 +2091,8 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       res.writeHead(204, {
         "Access-Control-Allow-Origin": "*",
         "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-        "Access-Control-Allow-Headers": "Authorization, Content-Type, X-AI-Account, X-AI-Fallback, X-AI-Timeout",
+        "Access-Control-Allow-Headers":
+          "Authorization, Content-Type, X-AI-Account, X-AI-Fallback, X-AI-Timeout, X-AI-Reuse, X-Session-Id, X-Session-Affinity",
         "Access-Control-Max-Age": "86400",
       });
       res.end();
@@ -1798,6 +2111,10 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
         for (const [acc, until] of cooldownUntil.entries()) {
           if (until > Date.now()) cooldowns[acc] = Math.ceil((until - Date.now()) / 1000);
         }
+        const dailyExhausted = {};
+        for (const [accModel, until] of dailyExhaustedUntil.entries()) {
+          if (until > Date.now()) dailyExhausted[accModel] = Math.ceil((until - Date.now()) / 1000);
+        }
         const prefixSummary = {};
         for (const [acc, map] of prefixCache.entries()) {
           if (map.size > 0) prefixSummary[acc] = map.size;
@@ -1811,12 +2128,17 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
           enabled: cfg.enabled,
           autostart: cfg.autostart,
           fallback: cfg.fallback,
+          auto_model_fallback: cfg.auto_model_fallback,
           max_concurrency_per_account: cfg.max_concurrency_per_account,
+          reuse_chat: cfg.reuse_chat,
+          max_reuse_turns: cfg.max_reuse_turns,
+          max_reuse_chars: cfg.max_reuse_chars,
           streaming_mode: "realtime-jspb-rpc",
           base_url: `http://127.0.0.1:${port}/v1`,
           key_path: store.keyPath,
           api_key: store.ensureKey(),
           cooldowns_sec: cooldowns,
+          daily_quota_exhausted_sec: dailyExhausted,
           in_flight_by_account: activeInFlight,
           prefix_cache_accounts: Object.keys(prefixSummary),
           prefix_cache_conversations: prefixSummary,
@@ -1841,6 +2163,12 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
       if (req.method === "POST" && urlPath === "/openai/rotate-key") {
         const api_key = store.rotateKey();
         sendOpenAIJson(res, 200, { ok: true, api_key, key_path: store.keyPath });
+        return true;
+      }
+      if (req.method === "POST" && urlPath === "/openai/clear-cooldowns") {
+        clearCooldowns();
+        prefixCache.clear();
+        sendOpenAIJson(res, 200, { ok: true, cleared_cooldowns: true, cleared_prefix_cache: true });
         return true;
       }
       return false;
@@ -1900,6 +2228,7 @@ function createOpenAIRouter({ userDataDir, pool, registry, readJsonBody, port, o
     store,
     handleRequest,
     markCooldown,
+    clearCooldowns,
     clearPrefixCache: () => prefixCache.clear(),
   };
 }

@@ -29,7 +29,7 @@ All commands output structured JSON to `stdout` and require **zero Python / zero
 ```powershell
 & $AI status --start                                             # Unified status of Gemini + AI Studio + ChatGPT & RAM
 & $AI warm [all|gemini|chatgpt|aistudio]                         # Pre-warm hidden tabs in tray (2h idle keep-warm)
-& $AI openai status|start|stop|key|concurrency|autostart|fallback # Manage OpenAI-compatible /v1 API (real-time SSE + parallel slots)
+& $AI openai status|start|stop|key|concurrency|reuse|reset-cooldown|autostart|fallback # Manage OpenAI-compatible /v1 API (real-time SSE + parallel slots + bounded chat rotation)
 & $AI pack .\src --compress --out context.md                     # Pack files/dirs into ONE AI-ready .md/.xml (zero-dep)
 & $AI sessions [--provider all|aistudio|gemini|chatgpt] [-l 20]  # List saved async sessions (job_id, chat_url, status)
 & $AI fetch <job_id|chat_url|uuid> --out-md result.md            # Fetch result of any submitted/timed-out session (3 providers)
@@ -226,13 +226,16 @@ Runs inside the System Tray shell with a **persistent API key** (`%APPDATA%\ai-w
 | Status, Base URL & API key | `& $AI openai status` · `& $AI openai key [--rotate] [--raw]` |
 | Enable / Disable `/v1/*` live | `& $AI openai start` · `& $AI openai stop` *(or System Tray checkbox)* |
 | Parallel slots per Google account (`1..8`, default `4`) | `& $AI openai concurrency 4` |
+| Bounded chat reuse (`on` / `off` / max turns `2..40`, default `8`) | `& $AI openai reuse 8` *(or `off` for 1-call-1-new-chat)* |
+| Auto-failover on daily per-model quota cap (`100 RPD`, default `on`) | `& $AI openai autofallback on` *(or `off`)* |
+| Clear soft 429 cooldowns & cached chat tabs | `& $AI openai reset-cooldown` |
 | Start with Windows (hidden in Tray) | `& $AI openai autostart on` *(or `off`)* |
-| Default failover on all-429 | `& $AI openai fallback gemini,chatgpt` *(or `none`)* |
+| Default failover on 429 (same-account model or cross-provider) | `& $AI openai fallback aistudio/carbon,gemini` *(or `none`)* |
 
 - **Endpoints**: `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/chat/completions` (CORS enabled, 32 MB body limit).
 - **Model syntax**: `[<account>@][<provider>/]<model>[:<effort>]` — e.g. `aistudio/helium`, `aistudio/neon:medium`, `aistudio/carbon:high`, `work@aistudio/neon`, `gemini/carbon`, `chatgpt/gpt-6.2`.
 - **Optional headers**: `X-AI-Account`, `X-AI-Fallback` (e.g. `gemini,chatgpt`), `X-AI-Timeout` (seconds). Response headers report `x-aiws-provider`, `x-aiws-account`, `x-aiws-reused`, `x-aiws-slot`.
-- **Coding Agent features**: **Real-time token-by-token SSE streaming** directly from AI Studio's progressive JSPB RPC (`reasoning_content` + `content` deltas live as generated, `include_usage`, `event: error` mid-stream spec, instant `AbortSignal` propagation), **Parallel Multi-Slot Pool on 1 Account** (`max_concurrency_per_account: 4` default, lazy-spawned & idle-evicted after 5m) + **20-conversation LRU Prefix Reuse** (`x-aiws-reused: true`, ~2s/turn across concurrent Pi/OpenCode/Hermes sessions without waiting or tab eviction), Prompt-based Tool-Call Shim (zero `<tool_call>` XML leakage during live stream), `response_format` (`json_object` / `json_schema`), multimodal base64 `image_url`, and automatic 15-min cooldown + multi-account Google rotation on `429`.
+- **Coding Agent features**: **Real-time token-by-token SSE streaming** directly from AI Studio's progressive JSPB RPC (`reasoning_content` + `content` deltas live as generated, `include_usage`, deferred pre-RPC SSE header commit so cold-load `429` returns real HTTP `429`, instant `AbortSignal` propagation), **Parallel Multi-Slot Pool on 1 Account** (`max_concurrency_per_account: 4` default, periodic 12-turn renderer recycle + immediate slot disposal & automatic backoff retry on `429`) + **Bounded 20-conversation LRU Prefix Reuse** (`max_reuse_turns: 8`, `10m` TTL, `prompt_cache_key`/`X-Session-Id` scope isolation, and automatic context compaction on rotation so long agent sessions never pile endlessly into 1 overloaded chat), Prompt-based Tool-Call Shim, `response_format` (`json_object` / `json_schema`), multimodal base64 `image_url`, and non-locking 60s per-model soft cooldown + multi-account / cross-model failover on `429`.
 
 ## ChatGPT + Projects (`ai-cli chatgpt ...`)
 

@@ -856,6 +856,208 @@ try {
       fs.rmSync(tmpMulti, { recursive: true, force: true });
     }
   });
+
+  await test("HTTP: Bounded Context Rotation (max_reuse_turns), Session Scope Isolation, Single-Account 429 Recovery & 2.5s Deferred SSE 429", async () => {
+    const tmpBound = fs.mkdtempSync(path.join(os.tmpdir(), "aiws-oai-bounded-"));
+    const runCalls = [];
+    let shouldFailNextReuse = false;
+    let shouldSlowFail429 = false;
+    let neonOnly429 = false;
+    const singleAccRegistry = {
+      list: () => ({ google: { accounts: [{ name: "main" }] }, chatgpt: { accounts: [{ name: "main" }] } }),
+    };
+    const boundPool = {
+      get(_prov, acc = "main") {
+        return {
+          accountName: acc || "main",
+          chat: { hasLiveNavGen: (g) => g > 0 },
+          async runTask(input) {
+            runCalls.push(input);
+            if (shouldSlowFail429) {
+              // Simulate 2.4s cold new_chat load (> old 2.2s flush timer!) before returning 429
+              await new Promise((r) => setTimeout(r, 2400));
+              return { ok: false, error: "429 quota after cold load", error_code: "QUOTA_EXHAUSTED" };
+            }
+            if (neonOnly429 && /neon/i.test(String(input.model || ""))) {
+              return { ok: false, error: "429 neon TPM limit", error_code: "QUOTA_EXHAUSTED" };
+            }
+            if (shouldFailNextReuse && input.continue_chat) {
+              shouldFailNextReuse = false;
+              return { ok: false, error: "429 bloated chat tab", error_code: "QUOTA_EXHAUSTED" };
+            }
+            const n = runCalls.length;
+            return {
+              ok: true,
+              text: `R_${n}`,
+              usage: { prompt_tokens: 10, output_tokens: 2, total_tokens: 12 },
+              chat_url: input.continue_chat ? input.chat_url || `https://aistudio.google.com/prompts/tab_${n}` : `https://aistudio.google.com/prompts/tab_${n}`,
+              nav_gen: n,
+              slot_id: 0,
+            };
+          },
+        };
+      },
+    };
+
+    const rtr = oai.createOpenAIRouter({
+      userDataDir: tmpBound,
+      pool: boundPool,
+      registry: singleAccRegistry,
+      readJsonBody,
+      port: 0,
+      reuseQuotaResetDelayMs: 20,
+    });
+    const key = rtr.store.ensureKey();
+    rtr.store.setConfig({ max_reuse_turns: 4 }); // 2 rounds per tab (u1+a1 = 2, u2+a2 = 4 -> Round 3 rotates to fresh new_chat!)
+    const srv = http.createServer((req, res) => rtr.handleRequest(req, res, (req.url || "/").split("?")[0], { loopbackToken }));
+    await new Promise((res) => srv.listen(0, "127.0.0.1", res));
+    const p = srv.address().port;
+
+    const callChat = async (body, extraHeaders = {}) => {
+      const res = await fetch(`http://127.0.0.1:${p}/v1/chat/completions`, {
+        method: "POST",
+        headers: { Authorization: `Bearer ${key}`, "Content-Type": "application/json", ...extraHeaders },
+        body: JSON.stringify(body),
+      });
+      const text = await res.text();
+      let json = null;
+      try {
+        json = JSON.parse(text);
+      } catch {}
+      return { status: res.status, headers: res.headers, text, json };
+    };
+
+    try {
+      // 1. Bounded chat rotation at max_reuse_turns = 4, then seamlessly reuses the NEW rotated tab on Round 4!
+      const msgs = [{ role: "user", content: "Turn 1" }];
+      const t1 = await callChat({ model: "aistudio/neon", messages: msgs });
+      assert.equal(t1.headers.get("x-aiws-reused"), "false");
+      msgs.push({ role: "assistant", content: t1.json.choices[0].message.content }, { role: "user", content: "Turn 2" });
+
+      const t2 = await callChat({ model: "aistudio/neon", messages: msgs });
+      assert.equal(t2.headers.get("x-aiws-reused"), "true", "Round 2 (tabTurns 2 < 4) must reuse Tab 1");
+      msgs.push({ role: "assistant", content: t2.json.choices[0].message.content }, { role: "user", content: "Turn 3" });
+
+      const t3 = await callChat({ model: "aistudio/neon", messages: msgs });
+      assert.equal(t3.headers.get("x-aiws-reused"), "false", "Round 3 (tabTurns 4 >= 4) MUST rotate to fresh new_chat Tab 2!");
+      assert.equal(Boolean(runCalls[runCalls.length - 1].continue_chat), false);
+      msgs.push({ role: "assistant", content: t3.json.choices[0].message.content }, { role: "user", content: "Turn 4" });
+
+      const t4 = await callChat({ model: "aistudio/neon", messages: msgs });
+      assert.equal(t4.headers.get("x-aiws-reused"), "true", "Round 4 must reuse freshly rotated Tab 2!");
+
+      // 2. Session Scope Isolation: different prompt_cache_key / X-Session-Id must NOT merge into the same chat tab
+      const sA1 = await callChat({ model: "aistudio/neon", prompt_cache_key: "sess-A", messages: [{ role: "user", content: "Same start" }] });
+      const sB2 = await callChat({
+        model: "aistudio/neon",
+        prompt_cache_key: "sess-B",
+        messages: [
+          { role: "user", content: "Same start" },
+          { role: "assistant", content: sA1.json.choices[0].message.content },
+          { role: "user", content: "Follow up from B" },
+        ],
+      });
+      assert.equal(sB2.headers.get("x-aiws-reused"), "false", "sess-B must never merge into sess-A's chat tab");
+
+      // 3. Single-Account Reuse 429 Self-Healing: if continue_chat hits 429 on single account, drops bloated tab & retries fresh new_chat!
+      shouldFailNextReuse = true;
+      const sA2 = await callChat({
+        model: "aistudio/neon",
+        prompt_cache_key: "sess-A",
+        messages: [
+          { role: "user", content: "Same start" },
+          { role: "assistant", content: sA1.json.choices[0].message.content },
+          { role: "user", content: "Follow up from A after tab 429" },
+        ],
+      });
+      assert.equal(sA2.status, 200);
+      assert.equal(sA2.headers.get("x-aiws-reused"), "false", "must recover via fresh new_chat when reused tab 429s");
+
+      // 4. Deferred SSE 429 after 2.4s cold load MUST return real HTTP 429 (not HTTP 200 mid-stream error!)
+      //    AND single-account soft cooldown must NOT lock out the next request once upstream recovers!
+      shouldSlowFail429 = true;
+      const slow429 = await callChat({
+        model: "aistudio/neon",
+        stream: true,
+        messages: [{ role: "user", content: "Cold load 429 test" }],
+      });
+      shouldSlowFail429 = false;
+      assert.equal(slow429.status, 429, "2.4s cold-load 429 on stream:true must still return real HTTP 429 for Pi retry!");
+      assert.equal(slow429.json.error.code, "rate_limit_exceeded");
+
+      // Immediately after 429 (while main:gemini-4-neon is in 60s soft cooldown), next call on single account STILL tries main and succeeds!
+      const recovered = await callChat({
+        model: "aistudio/neon",
+        stream: true,
+        messages: [{ role: "user", content: "Immediate recovery on single account" }],
+      });
+      assert.equal(recovered.status, 200, "single-account soft cooldown must NEVER deadlock main when upstream recovers!");
+
+      // 5. Same-account cross-model fallback (X-AI-Fallback: aistudio/carbon) when aistudio/neon hits 429
+      neonOnly429 = true;
+      const fbCarbon = await callChat(
+        { model: "aistudio/neon", messages: [{ role: "user", content: "Fallback to carbon on same account" }] },
+        { "X-AI-Fallback": "aistudio/carbon" }
+      );
+      neonOnly429 = false;
+      assert.equal(fbCarbon.status, 200);
+      assert.equal(fbCarbon.headers.get("x-aiws-provider"), "aistudio");
+      assert.equal(fbCarbon.headers.get("x-aiws-model-used"), "aistudio/gemini-4-carbon");
+
+      // 6. Automatic Daily Per-Model Quota Failover (Google 100 RPD `generate_requests_per_model_per_user`)
+      //    skips dead `neon` in 0ms on subsequent turns AND keeps Prefix Reuse working on sibling `gemini-helium`!
+      const callsBeforeDaily = runCalls.length;
+      let neonDailyExhausted = true;
+      const origGet = boundPool.get;
+      boundPool.get = (_prov, acc = "main") => {
+        const base = origGet(_prov, acc);
+        return {
+          ...base,
+          async runTask(input) {
+            if (neonDailyExhausted && /neon/i.test(String(input.model || ""))) {
+              runCalls.push(input);
+              return {
+                ok: false,
+                error: "Quota exceeded for metric: generativelanguage.googleapis.com/generate_requests_per_model_per_user, limit: 100, model: gemini-4-neon, description: Generate content requests per user per day limit exceeded.",
+                error_code: "QUOTA_EXHAUSTED",
+                daily_quota: true,
+              };
+            }
+            return base.runTask(input);
+          },
+        };
+      };
+
+      const d1 = await callChat({
+        model: "aistudio/neon",
+        prompt_cache_key: "daily-sess",
+        messages: [{ role: "user", content: "Daily failover turn 1" }],
+      });
+      assert.equal(d1.status, 200);
+      assert.equal(d1.headers.get("x-aiws-model-used"), "aistudio/gemini-helium");
+      assert.equal(d1.headers.get("x-aiws-fallback-reason"), "daily_model_quota");
+
+      const callsAfterD1 = runCalls.length;
+      const d2 = await callChat({
+        model: "aistudio/neon",
+        prompt_cache_key: "daily-sess",
+        messages: [
+          { role: "user", content: "Daily failover turn 1" },
+          { role: "assistant", content: d1.json.choices[0].message.content },
+          { role: "user", content: "Daily failover turn 2" },
+        ],
+      });
+      assert.equal(d2.status, 200);
+      assert.equal(d2.headers.get("x-aiws-model-used"), "aistudio/gemini-helium");
+      assert.equal(d2.headers.get("x-aiws-fallback-reason"), "daily_model_quota_cached");
+      assert.equal(d2.headers.get("x-aiws-reused"), "true", "Turn 2 during daily failover MUST hit Prefix Reuse on helium!");
+      assert.equal(runCalls.length - callsAfterD1, 1, "Turn 2 MUST skip dead neon completely (only 1 call directly to helium)!");
+      void callsBeforeDaily;
+    } finally {
+      srv.close();
+      fs.rmSync(tmpBound, { recursive: true, force: true });
+    }
+  });
 } finally {
   server.close();
   fs.rmSync(tmpUserData, { recursive: true, force: true });

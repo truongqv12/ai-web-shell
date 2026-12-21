@@ -25,6 +25,7 @@ const RPC_GENERATE = "MakerSuiteService/GenerateContent";
 const RPC_LIST_MODELS = "MakerSuiteService/ListModels";
 const NEW_CHAT_URL = "https://aistudio.google.com/prompts/new_chat";
 const DEFAULT_MAX_SLOTS = Math.max(1, Math.min(8, Number(process.env.AI_AISTUDIO_MAX_SLOTS || 4)));
+const MAX_SLOT_TURNS_BEFORE_RECYCLE = Math.max(4, Number(process.env.AI_AISTUDIO_MAX_SLOT_TURNS || 12));
 const EXTRA_SLOT_IDLE_MS = Math.max(60_000, Number(process.env.AI_AISTUDIO_EXTRA_SLOT_IDLE_MS || 5 * 60 * 1000));
 const HOT_CONVERSATION_PROTECT_MS = 90_000;
 
@@ -45,11 +46,17 @@ const EFFORT_LABELS = {
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
 
 class AIStudioError extends Error {
-  constructor(code, message, { retryable = false } = {}) {
+  constructor(code, message, { retryable = false, tier = null, dailyQuota = false } = {}) {
     super(`${code}: ${message}`);
     this.code = code;
     this.retryable = retryable;
+    this.tier = tier;
+    this.dailyQuota = dailyQuota;
   }
+}
+
+function isDailyQuotaMessage(msg) {
+  return /per[\s_-]*day|requests_per_model_per_user|per_day/i.test(String(msg || ""));
 }
 
 /** Normalize model names: "neon" -> "gemini-4-neon", "models/x" -> "x". */
@@ -407,18 +414,26 @@ function isChatModel(m) {
   );
 }
 
-function classifyGrpcError(grpcErr, accountName = "") {
+function classifyGrpcError(grpcErr, accountName = "", tier = null) {
   if (!grpcErr) return null;
   const { code, message } = grpcErr;
   // gRPC canonical codes: 8=RESOURCE_EXHAUSTED, 16=UNAUTHENTICATED, 7=PERMISSION_DENIED, 4=DEADLINE_EXHAUSTED, 13=INTERNAL, 14=UNAVAILABLE
   if (code === 8 || /RESOURCE_EXHAUSTED|quota|rate limit|429/i.test(message)) {
-    return new AIStudioError("QUOTA_EXHAUSTED", `AI Studio quota/rate limit for account '${accountName}': ${message}`);
+    return new AIStudioError("QUOTA_EXHAUSTED", `AI Studio quota/rate limit for account '${accountName}': ${message}`, {
+      retryable: false,
+      tier,
+      dailyQuota: isDailyQuotaMessage(message),
+    });
   }
   if (code === 16 || /UNAUTHENTICATED|sign-in|login/i.test(message)) {
     return new AIStudioError("AUTH_REQUIRED", `AI Studio authentication required: ${message}`);
   }
   if (code === 7) {
-    return new AIStudioError("AISTUDIO_PERMISSION_DENIED", message, { retryable: false });
+    // Missing tier header on gRPC code 7 = cold BrowserWindow clicked Run before G1/auth interceptor hydrated
+    if (!tier) {
+      return new AIStudioError("AISTUDIO_PERMISSION_BOOTSTRAP", message, { retryable: true, tier: null });
+    }
+    return new AIStudioError("AISTUDIO_PERMISSION_DENIED", message, { retryable: false, tier });
   }
   const retryable = code === 4 || code === 13 || code === 14;
   return new AIStudioError(`AISTUDIO_GRPC_${code}`, message, { retryable });
@@ -634,6 +649,7 @@ class ChatSlot {
     this.appliedSettings = null;
     this.lastUsedAt = Date.now();
     this.turnsCompleted = 0;
+    this.modelsSeenAt = 0;
     this._hookAttached = false;
     this._rpcListeners = new Set();
     this._passiveModelsChunks = new Map();
@@ -700,6 +716,9 @@ class ChatSlot {
     });
     this._hookAttached = false;
     this.appliedSettings = null;
+    this.turnsCompleted = 0;
+    this.modelsSeenAt = 0;
+    this.lastChatUrl = "";
     this._windowReady = win.loadURL("about:blank").catch(() => {});
     this.win = win;
     return win;
@@ -746,6 +765,7 @@ class ChatSlot {
       else if (ev.type === "chunk" && ev.delta && this._passiveModelsChunks.has(ev.rpcId)) {
         this._passiveModelsChunks.get(ev.rpcId).push(ev.delta);
       } else if (ev.type === "end" && this._passiveModelsChunks.has(ev.rpcId)) {
+        this.modelsSeenAt = Date.now();
         const raw = this._passiveModelsChunks.get(ev.rpcId).join("");
         this._passiveModelsChunks.delete(ev.rpcId);
         const models = parseListModels(raw);
@@ -773,6 +793,10 @@ class ChatSlot {
     this._rpcListeners.clear();
     this._passiveModelsChunks.clear();
     this._hookAttached = false;
+    this.appliedSettings = null;
+    this.turnsCompleted = 0;
+    this.modelsSeenAt = 0;
+    this.lastChatUrl = "";
     if (this.win && !this.win.isDestroyed()) {
       try {
         if (this.win.webContents.debugger.isAttached()) {
@@ -1034,18 +1058,32 @@ class AIStudioChat {
     await slot.ensureStreamHook();
     const wc = slot.win.webContents;
     const cur = wc.getURL() || "";
+    const isNewChat = /\/prompts\/new_chat\b/.test(String(url));
+    const isFirstWindowLoad = slot.modelsSeenAt === 0 && (!cur || cur === "about:blank");
     if (cur && cur !== "about:blank") {
       await wc.executeJavaScript("window.__aiwsOldDoc = true;", true).catch(() => {});
-    }
-    if (cur && cur.replace(/\/$/, "") === String(url).replace(/\/$/, "")) {
-      await Promise.race([wc.loadURL("about:blank").catch(() => {}), delay(3000)]);
+      // Always hop through about:blank before loading new_chat (or reloading the exact same URL)
+      // so any previous /prompts/<id> Angular component tree, editor buffer, and stale G1 state unmount cleanly.
+      if (isNewChat || cur.replace(/\/$/, "") === String(url).replace(/\/$/, "")) {
+        await Promise.race([wc.loadURL("about:blank").catch(() => {}), delay(3000)]);
+      }
     }
     await Promise.race([wc.loadURL(url).catch(() => {}), delay(30000)]);
     if (/accounts\.google\.com/.test(wc.getURL())) {
       throw new AIStudioError("AUTH_REQUIRED", `AI Studio redirected to Google sign-in. Run: ai-cli login gemini ${this.owner.accountName || ""}`.trim());
     }
-    await this._waitFor(wc, `!window.__aiwsOldDoc && Boolean($q('promptBox'))`, 30000, "prompt box");
+    const readyExpr = isNewChat
+      ? `!window.__aiwsOldDoc && Boolean($q('promptBox')) && $qa('turn').length === 0`
+      : `!window.__aiwsOldDoc && Boolean($q('promptBox'))`;
+    await this._waitFor(wc, readyExpr, 30000, isNewChat ? "clean new_chat prompt box" : "prompt box");
     await wc.executeJavaScript(AISTUDIO_RPC_HOOK_SCRIPT, true).catch(() => {});
+    if (isFirstWindowLoad) {
+      // Allow ListModels + X-AIStudio-G1-Tier entitlement bootstrap to finish on a brand-new renderer (breaks early as soon as ListModels ends)
+      const waitEnd = Date.now() + 3500;
+      while (!slot.modelsSeenAt && Date.now() < waitEnd) {
+        await delay(100);
+      }
+    }
   }
 
   async _setThinking(wc, label) {
@@ -1177,7 +1215,7 @@ class AIStudioChat {
    *  - Resolves immediately when the outer JSPB array closes (`depth: 1 -> 0`) OR XHR finishes
    *  - Supports `AbortSignal` to cancel active generation instantly
    */
-  async _captureStreamingRpc(slot, kind, trigger, timeoutMs, { retry = null, onStream = null, signal = null } = {}) {
+  async _captureStreamingRpc(slot, kind, trigger, timeoutMs, { retry = null, onStream = null, onRpcStart = null, signal = null } = {}) {
     await slot.ensureStreamHook();
     const wc = slot.win.webContents;
 
@@ -1246,6 +1284,11 @@ class AIStudioChat {
           tier = ev.tier || tier;
           rawChunks.length = 0;
           if (kind === "generate") parser = createIncrementalGenerateParser(onStream);
+          if (onRpcStart) {
+            try {
+              onRpcStart({ rpcId: ev.rpcId, tier });
+            } catch {}
+          }
           return;
         }
         if (!activeRpcId || ev.rpcId !== activeRpcId) return;
@@ -1302,8 +1345,27 @@ class AIStudioChat {
   // ---------------------------------------------------------------- single attempt on a slot
 
   async _attemptOnSlot(slot, opts, attemptNo, state) {
-    const { text, modelId, effort, system, grounding, files, rpcTimeoutMs, onStream, signal } = opts;
+    const { text, modelId, effort, system, grounding, files, rpcTimeoutMs, onStream, onRpcStart, signal } = opts;
     if (signal?.aborted) throw new AIStudioError("AISTUDIO_ABORTED", "Request aborted", { retryable: false });
+
+    const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || slot.lastChatUrl || "" : "");
+    if (slot.isAlive()) {
+      const preCur = slot.currentUrl();
+      const preOnTarget = continueUrl ? preCur.replace(/\/$/, "") === continueUrl.replace(/\/$/, "") : false;
+      const preSameLiveTurn =
+        Boolean(opts.continue_chat && opts.expected_nav_gen && slot.navGen === opts.expected_nav_gen) &&
+        /aistudio\.google\.com\/prompts\//.test(preCur);
+      const willKeepCurrent =
+        attemptNo === 0 &&
+        (preSameLiveTurn ||
+          (opts.continue_chat && !opts.chat_url && !opts.expected_nav_gen && /aistudio\.google\.com\/prompts\/(?!new_chat)/.test(preCur)) ||
+          preOnTarget);
+      // Periodically recycle long-lived renderers between separate chats so Angular/G1 entitlement state never goes stale
+      if (!willKeepCurrent && slot.turnsCompleted >= MAX_SLOT_TURNS_BEFORE_RECYCLE) {
+        await slot.dispose();
+        this.owner.rendererRecycles = (this.owner.rendererRecycles || 0) + 1;
+      }
+    }
 
     slot.ensureWindow();
     const wc = slot.win.webContents;
@@ -1313,7 +1375,6 @@ class AIStudioChat {
     slot.navGen = navGen;
 
     let target = NEW_CHAT_URL + (modelId ? `?model=${encodeURIComponent(modelId)}` : "");
-    const continueUrl = opts.chat_url || (opts.continue_chat ? state.chatUrl || slot.lastChatUrl || "" : "");
     if (continueUrl) target = continueUrl;
     const onTarget = continueUrl ? cur.replace(/\/$/, "") === continueUrl.replace(/\/$/, "") : false;
     const sameLiveTurn =
@@ -1399,42 +1460,60 @@ class AIStudioChat {
       cap = await this._captureStreamingRpc(slot, "generate", () => submit(false), rpcTimeoutMs, {
         retry: () => submit(true),
         onStream: wrappedStream,
+        onRpcStart,
         signal,
       });
     } catch (err) {
       // Never retry on top of an attempt that already streamed partial tokens to the caller!
-      if (streamedAny && err instanceof AIStudioError) {
-        err.retryable = false;
+      if (err instanceof AIStudioError) {
+        err.streamedAny = streamedAny;
+        if (streamedAny) err.retryable = false;
       }
       throw err;
     }
 
     const body = String(cap.body || "");
+    const parsed = cap.parsed || parseGenerateResponse(body);
     if (cap.status === 429 || /RESOURCE_EXHAUSTED|quota/i.test(cap.status !== 200 ? body : "")) {
-      throw new AIStudioError("QUOTA_EXHAUSTED", `AI Studio quota/rate limit for account '${this.owner.accountName}': ${body.slice(0, 200)}`);
+      const qErr = new AIStudioError(
+        "QUOTA_EXHAUSTED",
+        `AI Studio quota/rate limit for account '${this.owner.accountName}': ${body.slice(0, 500)}`,
+        { retryable: false, tier: cap.tier || null, dailyQuota: isDailyQuotaMessage(body) }
+      );
+      qErr.streamedAny = streamedAny;
+      throw qErr;
     }
-    if (cap.status === 401 || cap.status === 403) {
+    if (parsed.grpc_error && !parsed.text) {
+      const grpcClassified = classifyGrpcError(parsed.grpc_error, this.owner.accountName, cap.tier || null);
+      if (grpcClassified) {
+        grpcClassified.streamedAny = streamedAny;
+        if (streamedAny) grpcClassified.retryable = false;
+        throw grpcClassified;
+      }
+    }
+    if (cap.status === 401) {
       throw new AIStudioError("AUTH_REQUIRED", `HTTP ${cap.status}: ${body.slice(0, 200)}`);
+    }
+    if (cap.status === 403) {
+      if (!cap.tier && /does not have permission/i.test(body)) {
+        throw new AIStudioError("AISTUDIO_PERMISSION_BOOTSTRAP", body.slice(0, 300), { retryable: !streamedAny });
+      }
+      throw new AIStudioError("AISTUDIO_PERMISSION_DENIED", `HTTP 403: ${body.slice(0, 300)}`, { retryable: false, tier: cap.tier || null });
     }
     if (cap.status && cap.status !== 200) {
       throw new AIStudioError(`AISTUDIO_HTTP_${cap.status}`, body.slice(0, 300), { retryable: !streamedAny && cap.status >= 500 });
     }
 
-    const parsed = cap.parsed || parseGenerateResponse(body);
-    if (parsed.grpc_error && !parsed.text) {
-      const grpcClassified = classifyGrpcError(parsed.grpc_error, this.owner.accountName);
-      if (grpcClassified) {
-        if (streamedAny) grpcClassified.retryable = false;
-        throw grpcClassified;
-      }
-    }
-
     if (!parsed.text) {
       const alert = await this._eval(
         wc,
-        this._js(`return $qa('errorText').map(e => (e.innerText||'').trim()).filter(Boolean).join(' | ').slice(0, 300);`)
+        this._js(`return $qa('errorText').map(e => (e.innerText||'').trim()).filter(Boolean).join(' | ').slice(0, 400);`)
       ).catch(() => "");
-      if (/quota|rate limit|exhausted/i.test(alert)) throw new AIStudioError("QUOTA_EXHAUSTED", alert);
+      if (/quota|rate limit|exhausted/i.test(alert)) {
+        const qErr = new AIStudioError("QUOTA_EXHAUSTED", alert, { retryable: false, tier: cap.tier || null });
+        qErr.streamedAny = streamedAny;
+        throw qErr;
+      }
       throw new AIStudioError("AISTUDIO_EMPTY_RESPONSE", `${alert || "no text"} (raw: ${body.slice(0, 200)})`, {
         retryable: !streamedAny,
       });
@@ -1492,12 +1571,32 @@ class AIStudioChat {
       continue_chat: Boolean(input.continue_chat),
       expected_nav_gen: Number(input.expected_nav_gen || 0),
       retries: Math.max(0, Math.min(5, Number(input.retries ?? 2))),
+      quotaBackoff: input.quota_backoff !== false && !input.continue_chat,
+      quotaBackoffMs: Array.isArray(input.quota_backoff_ms) ? input.quota_backoff_ms : [15000, 30000],
       rpcTimeoutMs: Math.max(30, Number(input.rpc_timeout_sec || input.timeout_sec || 900)) * 1000,
       tag: input.tag || "",
       onLateChatUrl: typeof input.onLateChatUrl === "function" ? input.onLateChatUrl : null,
       onStream: typeof input.onStream === "function" ? input.onStream : null,
+      onRpcStart: typeof input.onRpcStart === "function" ? input.onRpcStart : null,
+      onRetryBeforeStream: typeof input.onRetryBeforeStream === "function" ? input.onRetryBeforeStream : null,
       signal: input.signal || null,
     };
+
+    const abortableDelay = (ms, signal) =>
+      new Promise((resolve, reject) => {
+        if (signal?.aborted) {
+          return reject(new AIStudioError("AISTUDIO_ABORTED", "Request aborted during retry backoff", { retryable: false }));
+        }
+        const t = setTimeout(() => {
+          if (signal) signal.removeEventListener("abort", onAb);
+          resolve();
+        }, ms);
+        const onAb = () => {
+          clearTimeout(t);
+          reject(new AIStudioError("AISTUDIO_ABORTED", "Request aborted during retry backoff", { retryable: false }));
+        };
+        if (signal) signal.addEventListener("abort", onAb, { once: true });
+      });
 
     const job = {
       id: crypto.randomUUID(),
@@ -1521,8 +1620,10 @@ class AIStudioChat {
       job.slotId = slot.slotId;
       job.status = "running";
       const t0 = Date.now();
+      let quotaRetriesUsed = 0;
+      const maxQuotaRetries = opts.quotaBackoff ? Math.min(2, opts.quotaBackoffMs.length) : 0;
       try {
-        for (let i = 0; i <= opts.retries; i++) {
+        for (let i = 0; i <= opts.retries + maxQuotaRetries; i++) {
           try {
             const r = await this._attemptOnSlot(slot, opts, i, job);
             job.chatUrl = r.chat_url || job.chatUrl;
@@ -1555,16 +1656,50 @@ class AIStudioChat {
             return result;
           } catch (err) {
             const e = err instanceof AIStudioError ? err : new AIStudioError("AISTUDIO_ERROR", err?.message || String(err), { retryable: true });
-            job.attempts.push({ attempt: i + 1, error: e.message });
-            if (!e.retryable || i === opts.retries || opts.signal?.aborted) {
+            job.attempts.push({ attempt: i + 1, error: e.message, tier: e.tier || null });
+
+            if (e.code === "QUOTA_EXHAUSTED") {
+              // Genuine TIER2 per-day per-model cap (e.g. 100 RPD on gemini-4-neon): slot is healthy, do NOT waste 45s sleeping on same model!
+              if (e.dailyQuota && e.tier) {
+                job.status = "error";
+                job.error = e;
+                throw e;
+              }
+              // Stale renderer (missing X-AIStudio-G1-Tier) or transient per-minute TPM spike: dispose slot so fresh renderer hydrates TIER2
+              await slot.dispose();
+              this.owner.rendererRecycles = (this.owner.rendererRecycles || 0) + 1;
+              if (!e.streamedAny && !opts.signal?.aborted && quotaRetriesUsed < maxQuotaRetries) {
+                const waitMs = !e.tier && quotaRetriesUsed === 0 ? 2000 : opts.quotaBackoffMs[quotaRetriesUsed] || 15000;
+                quotaRetriesUsed++;
+                if (opts.onRetryBeforeStream) {
+                  try {
+                    opts.onRetryBeforeStream({ reason: "QUOTA_EXHAUSTED", waitMs, attempt: i + 1, tier: e.tier || null });
+                  } catch {}
+                }
+                await abortableDelay(waitMs, opts.signal);
+                continue;
+              }
               job.status = "error";
               job.error = e;
               throw e;
             }
+
+            const regularAttemptsLeft = i - quotaRetriesUsed < opts.retries;
+            if (!e.retryable || !regularAttemptsLeft || opts.signal?.aborted) {
+              job.status = "error";
+              job.error = e;
+              throw e;
+            }
+            if (!e.streamedAny && opts.onRetryBeforeStream) {
+              try {
+                opts.onRetryBeforeStream({ reason: e.code, attempt: i + 1 });
+              } catch {}
+            }
             if (/UNRESPONSIVE|UI_CHANGED/.test(e.code)) {
               await slot.dispose();
+              this.owner.rendererRecycles = (this.owner.rendererRecycles || 0) + 1;
             }
-            await delay([1500, 4000, 8000, 15000, 20000][i] || 20000);
+            await abortableDelay([1500, 4000, 8000, 15000, 20000][Math.max(0, i - quotaRetriesUsed)] || 20000, opts.signal);
           }
         }
         throw new Error("unreachable");
@@ -1660,6 +1795,7 @@ class AIStudioChat {
         error_code: e.code || "AISTUDIO_ERROR",
         attempts: job.attempts,
         retryable: Boolean(e.retryable),
+        daily_quota: Boolean(e.dailyQuota),
       };
     }
     upsertSession({ job_id, provider: "aistudio", mode: "chat", status: "timed_out", chat_url: job.chatUrl || undefined });

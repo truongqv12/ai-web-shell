@@ -32,6 +32,8 @@ const DEFAULT_MAX_REUSE_TURNS = 8;
 const DEFAULT_MAX_REUSE_CHARS = 160_000;
 const COMPACT_CONTEXT_THRESHOLD_CHARS = 180_000;
 const COMPACT_OLD_TOOL_OUTPUT_CHARS = 12_000;
+const MAX_TOOL_CALLS_PER_TURN = 20;
+const MAX_CONSECUTIVE_DUPLICATE_TOOLS = 3;
 const KEEPALIVE_MS = 8 * 1000;
 const SSE_POST_RPC_START_FLUSH_MS = 12_000;
 const SSE_NON_RPC_PROVIDER_FLUSH_MS = 25_000;
@@ -48,10 +50,10 @@ const AISTUDIO_ALIASES = new Set([
 ]);
 
 const DAILY_QUOTA_AUTO_FALLBACK_MAP = {
-  "gemini-4-neon": ["aistudio/helium", "aistudio/gemini-3.1-pro-preview", "aistudio/carbon", "aistudio/gemini-3.8-flash"],
-  "gemini-4-carbon": ["aistudio/gemini-3.1-pro-preview", "aistudio/helium", "aistudio/neon", "aistudio/gemini-3.8-flash"],
+  "gemini-4-neon": ["aistudio/gemini-3.1-pro-preview", "aistudio/carbon", "aistudio/helium", "aistudio/gemini-3.8-flash"],
+  "gemini-4-carbon": ["aistudio/gemini-3.1-pro-preview", "aistudio/neon", "aistudio/helium", "aistudio/gemini-3.8-flash"],
   "gemini-helium": ["aistudio/gemini-3.8-flash", "aistudio/gemini-3.1-pro-preview", "aistudio/neon"],
-  default: ["aistudio/helium", "aistudio/gemini-3.1-pro-preview", "aistudio/gemini-3.8-flash"],
+  default: ["aistudio/gemini-3.1-pro-preview", "aistudio/helium", "aistudio/gemini-3.8-flash"],
 };
 
 function isDailyQuotaError(errOrMsg) {
@@ -183,6 +185,20 @@ function sha256(s) {
 
 function canonicalTextForHash(s) {
   return String(s || "").replace(/\r\n/g, "\n").trim();
+}
+
+/**
+ * Strip NUL bytes and repair lone unpaired UTF-16 surrogates (e.g. from 50KB byte-truncated tool stdout)
+ * so Google AI Studio's protobuf UTF-8 validator never rejects requests with `AISTUDIO_GRPC_3: invalid argument`.
+ */
+function sanitizeOutboundUtf8(s) {
+  let out = String(s || "");
+  if (typeof out.toWellFormed === "function") {
+    out = out.toWellFormed();
+  } else {
+    out = out.replace(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g, "\uFFFD");
+  }
+  return out.replace(/\x00/g, "");
 }
 
 function openaiBaseHeaders(extra = {}) {
@@ -469,9 +485,10 @@ function buildToolSystemPrompt(tools, parallelToolCalls) {
     "# Tool Calling Protocol",
     "You may either answer the user directly OR call one or more of the tools below when needed.",
     parallelRule,
-    'To call a tool, output ONLY valid JSON inside <tool_call>...</tool_call> tags with exact keys "name" and "arguments" (an object):',
-    '<tool_call>{"name":"tool_name","arguments":{"param":"value"}}</tool_call>',
-    "Do NOT wrap <tool_call> in markdown code fences. When a tool result is provided later inside <tool_result>...</tool_result>, use it to continue.",
+    'To call a tool, output ONLY strict valid single-line JSON inside <tool_call>...</tool_call> tags with exact keys "name" and "arguments" (an object):',
+    '<tool_call>{"name":"tool_name","arguments":{"param":"line1\\nline2"}}</tool_call>',
+    'Always escape newlines inside JSON strings as \\n and double quotes as \\". Do NOT wrap <tool_call> in markdown code fences.',
+    "CRITICAL STOP RULE: Immediately after closing your last </tool_call> tag for the current step, END YOUR TURN AT ONCE. NEVER output <tool_result>, [Tool], [User], or simulate/guess tool outputs yourself — wait for the real tool execution result in the next turn.",
     "",
     "Available tools (JSON):",
     JSON.stringify(defs),
@@ -583,14 +600,194 @@ function findBalancedJsonEnd(str, openIdx) {
 }
 
 /**
+ * Repair common LLM JSON glitches strictly inside/around string literals when `JSON.parse` fails:
+ *  - Pass 1: exact `JSON.parse`
+ *  - Pass 2: escape literal control chars (`\n`, `\r`, `\t`, `0x00..0x1f`) inside `"..."` strings + strip trailing commas
+ *  - Pass 3: also escape invalid single backslashes (`\$`, `\s`, `D:\youtube`) inside `"..."` strings
+ */
+function parseLenientToolJson(raw) {
+  const s = String(raw || "").trim();
+  if (!s) return null;
+  try {
+    return JSON.parse(s);
+  } catch {}
+
+  const sanitize = (fixBadBackslashes) => {
+    let out = "";
+    let inStr = false;
+    let esc = false;
+    for (let i = 0; i < s.length; i++) {
+      const ch = s[i];
+      const code = s.charCodeAt(i);
+      if (inStr) {
+        if (esc) {
+          esc = false;
+          if (fixBadBackslashes) {
+            const isHex4 = ch === "u" && /^[0-9a-fA-F]{4}$/.test(s.slice(i + 1, i + 5));
+            const validEsc = ch === '"' || ch === "\\" || ch === "/" || ch === "b" || ch === "f" || ch === "n" || ch === "r" || ch === "t" || isHex4;
+            if (!validEsc) {
+              // Double the previous backslash so literal `\$` or `D:\youtube` parses cleanly
+              out += "\\";
+            }
+          }
+          out += ch;
+          continue;
+        }
+        if (ch === "\\") {
+          esc = true;
+          out += ch;
+          continue;
+        }
+        if (ch === '"') {
+          inStr = false;
+          out += ch;
+          continue;
+        }
+        if (code < 0x20) {
+          if (code === 0x0a) out += "\\n";
+          else if (code === 0x0d) out += "\\r";
+          else if (code === 0x09) out += "\\t";
+          else out += "\\u" + code.toString(16).padStart(4, "0");
+          continue;
+        }
+        out += ch;
+      } else {
+        if (ch === '"') {
+          inStr = true;
+          out += ch;
+          continue;
+        }
+        if (ch === ",") {
+          let look = i + 1;
+          while (look < s.length && /\s/.test(s[look])) look++;
+          if (s[look] === "}" || s[look] === "]") continue;
+        }
+        out += ch;
+      }
+    }
+    return out;
+  };
+
+  try {
+    return JSON.parse(sanitize(false));
+  } catch {}
+  try {
+    return JSON.parse(sanitize(true));
+  } catch {}
+  return null;
+}
+
+const HALLUCINATED_POST_TOOL_RE = /<\/?tool_result\b|(?:^|\n)\s*\[(?:Tool|User|System)\]\s*(?:\n|<|$)|mitigation:thought/i;
+
+/**
+ * Inspect model text for closed `<tool_call>` blocks and detect if the model has started:
+ *  1. Hallucinating `<tool_result>`, `[Tool]`, `[User]`, or `mitigation:thought` OUTSIDE `<tool_call>...</tool_call>`, OR
+ *  2. Spinning in an infinite duplicate `<tool_call>` repetition loop (`>= 3` identical consecutive calls or `>= 20` calls).
+ * Used both at live-stream time (to abort the upstream RPC immediately) and in `parseToolCalls` (to strip hallucinated tails).
+ */
+function inspectToolCallBoundaries(rawText) {
+  const text = String(rawText || "");
+  const openTag = "<tool_call>";
+  const closeTag = "</tool_call>";
+  const firstOpen = text.indexOf(openTag);
+  if (firstOpen < 0) return { shouldEarlyStop: false, cutoffIdx: -1, closedBlocks: 0 };
+
+  let pos = firstOpen;
+  let closedBlocks = 0;
+  let lastBlockEnd = -1;
+  let lastSig = "";
+  let consecutiveDupes = 0;
+
+  while (pos < text.length) {
+    const start = text.indexOf(openTag, pos);
+    if (start < 0) break;
+
+    if (closedBlocks > 0 && start > lastBlockEnd) {
+      const gap = text.slice(lastBlockEnd, start);
+      if (HALLUCINATED_POST_TOOL_RE.test(gap)) {
+        return { shouldEarlyStop: true, cutoffIdx: lastBlockEnd, closedBlocks, reason: "hallucinated_turn_boundary" };
+      }
+    }
+
+    let scan = start + openTag.length;
+    while (scan < text.length && /\s/.test(text[scan])) scan++;
+    if (text.slice(scan, scan + 3) === "```") {
+      const nl = text.indexOf("\n", scan);
+      if (nl < 0) break;
+      scan = nl + 1;
+      while (scan < text.length && /\s/.test(text[scan])) scan++;
+    }
+    if (scan >= text.length) break;
+
+    let jsonEnd = -1;
+    let blockEnd = -1;
+    if (text[scan] === "{" || text[scan] === "[") {
+      jsonEnd = findBalancedJsonEnd(text, scan);
+    }
+    if (jsonEnd > scan) {
+      let after = jsonEnd;
+      while (after < text.length && /\s/.test(text[after])) after++;
+      if (text.slice(after, after + 3) === "```") {
+        after += 3;
+        while (after < text.length && /\s/.test(text[after])) after++;
+      }
+      if (text.startsWith(closeTag, after)) {
+        blockEnd = after + closeTag.length;
+      } else if (text.indexOf(openTag, after) >= 0) {
+        blockEnd = after;
+      } else {
+        // Wait for `</tool_call>` during live streaming before treating block as closed
+        break;
+      }
+    } else {
+      const closeIdx = text.indexOf(closeTag, scan);
+      if (closeIdx < 0) break;
+      jsonEnd = closeIdx;
+      blockEnd = closeIdx + closeTag.length;
+    }
+
+    closedBlocks++;
+    const sig = text.slice(scan, jsonEnd).replace(/\s+/g, " ").trim();
+    if (sig && sig === lastSig) {
+      consecutiveDupes++;
+    } else {
+      lastSig = sig;
+      consecutiveDupes = 1;
+    }
+
+    lastBlockEnd = blockEnd;
+    if (consecutiveDupes >= MAX_CONSECUTIVE_DUPLICATE_TOOLS) {
+      return { shouldEarlyStop: true, cutoffIdx: lastBlockEnd, closedBlocks, reason: "duplicate_tool_loop" };
+    }
+    if (closedBlocks >= MAX_TOOL_CALLS_PER_TURN) {
+      return { shouldEarlyStop: true, cutoffIdx: lastBlockEnd, closedBlocks, reason: "max_tool_calls_cap" };
+    }
+    pos = blockEnd;
+  }
+
+  if (closedBlocks > 0 && lastBlockEnd >= 0 && lastBlockEnd < text.length) {
+    const tailGap = text.slice(lastBlockEnd);
+    if (HALLUCINATED_POST_TOOL_RE.test(tailGap)) {
+      return { shouldEarlyStop: true, cutoffIdx: lastBlockEnd, closedBlocks, reason: "hallucinated_turn_boundary" };
+    }
+  }
+
+  return { shouldEarlyStop: false, cutoffIdx: -1, closedBlocks };
+}
+
+/**
  * Parse `<tool_call>{...}</tool_call>` (or `<tool_call>[...]</tool_call>`) blocks from model output.
- * Resilient to literal `</tool_call>` inside JSON string values, markdown fences, and unclosed tags.
+ * Resilient to literal newlines/control chars inside JSON strings, literal `</tool_call>` inside JSON values,
+ * markdown fences, unclosed tags, duplicate tool-call loops, and hallucinated `<tool_result>` roleplay tails.
  */
 function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) {
-  const text = String(rawText || "");
-  if (!tools || !tools.length || !text.includes("<tool_call>")) {
-    return { content: text, tool_calls: [] };
+  const fullText = String(rawText || "");
+  if (!tools || !tools.length || !fullText.includes("<tool_call>")) {
+    return { content: fullText, tool_calls: [] };
   }
+
+  const boundary = inspectToolCallBoundaries(fullText);
+  const text = boundary.cutoffIdx > 0 ? fullText.slice(0, boundary.cutoffIdx) : fullText;
 
   const allowedNames = new Set(
     tools
@@ -603,6 +800,7 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
   const openTag = "<tool_call>";
   const closeTag = "</tool_call>";
   let pos = 0;
+  let prevDedupSig = "";
 
   while (pos < text.length) {
     const start = text.indexOf(openTag, pos);
@@ -623,10 +821,8 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
     if (text[scan] === "{" || text[scan] === "[") {
       const jsonEnd = findBalancedJsonEnd(text, scan);
       if (jsonEnd > scan) {
-        try {
-          const val = JSON.parse(text.slice(scan, jsonEnd));
-          parsedItems = Array.isArray(val) ? val : [val];
-        } catch {}
+        const val = parseLenientToolJson(text.slice(scan, jsonEnd));
+        if (val !== null) parsedItems = Array.isArray(val) ? val : [val];
         let after = jsonEnd;
         while (after < text.length && /\s/.test(text[after])) after++;
         if (text.slice(after, after + 3) === "```") {
@@ -638,32 +834,48 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
         } else {
           blockEnd = after;
         }
+      } else {
+        const closeIdx = text.indexOf(closeTag, scan);
+        if (closeIdx > scan) {
+          const inner = text.slice(scan, closeIdx).replace(/```\s*$/, "").trim();
+          const val = parseLenientToolJson(inner);
+          if (val !== null) {
+            parsedItems = Array.isArray(val) ? val : [val];
+            blockEnd = closeIdx + closeTag.length;
+          }
+        }
       }
     }
 
-    if (blockEnd < 0) {
+    if (blockEnd < 0 || !parsedItems) {
       const closeIdx = text.indexOf(closeTag, bodyStart);
       pos = closeIdx >= 0 ? closeIdx + closeTag.length : bodyStart;
       continue;
     }
 
     let matchedInBlock = false;
-    for (const parsed of parsedItems || []) {
+    for (const parsed of parsedItems) {
       const rawName = parsed && typeof parsed === "object" ? parsed.name || parsed.tool || parsed.function : "";
       if (typeof rawName === "string" && rawName.trim()) {
         const fnName = rawName.trim();
         if (!allowedNames.size || allowedNames.has(fnName)) {
           const rawArgs = parsed.arguments ?? parsed.parameters ?? parsed.args ?? {};
           const argsStr = typeof rawArgs === "string" ? rawArgs : JSON.stringify(rawArgs);
-          calls.push({
-            id: `call_${crypto.randomBytes(12).toString("hex")}`,
-            type: "function",
-            function: {
-              name: fnName,
-              arguments: argsStr,
-            },
-          });
+          const dedupSig = `${fnName}\0${argsStr}`;
           matchedInBlock = true;
+          // Collapse consecutive duplicate tool calls from model repetition loops while removing their raw XML range
+          if (dedupSig === prevDedupSig) continue;
+          prevDedupSig = dedupSig;
+          if (calls.length < MAX_TOOL_CALLS_PER_TURN) {
+            calls.push({
+              id: `call_${crypto.randomBytes(12).toString("hex")}`,
+              type: "function",
+              function: {
+                name: fnName,
+                arguments: argsStr,
+              },
+            });
+          }
         }
       }
     }
@@ -685,7 +897,10 @@ function parseToolCalls(rawText, tools = [], { parallelToolCalls = true } = {}) 
     cur = e;
   }
   rem += text.slice(cur);
-  rem = rem.replace(/```(?:xml|json)?\s*```/g, "").trim();
+  rem = rem
+    .replace(/```(?:xml|json)?\s*```/g, "")
+    .replace(/\s*<\/?tool(?:_[a-z]*)?$/i, "")
+    .trim();
 
   return {
     content: rem || null,
@@ -1403,12 +1618,17 @@ function createOpenAIRouter({
     timeoutSec,
     maxConcurrency,
     allowQuotaBackoff = false,
+    shouldEarlyStopText = null,
     onLateChatUrl,
     onStream,
     onRpcStart,
     onRetryBeforeStream,
     signal,
   }) {
+    const cleanSystem = sanitizeOutboundUtf8(systemPrompt);
+    const cleanFull = sanitizeOutboundUtf8(fullPrompt);
+    const cleanDelta = sanitizeOutboundUtf8(deltaPrompt);
+
     if (provider === "aistudio") {
       const mgr = pool.get("aistudio", account);
       if (reuseChatUrl || reuseNavGen) {
@@ -1424,7 +1644,7 @@ function createOpenAIRouter({
         let reuseQuotaFailed = false;
         try {
           r = await mgr.runTask({
-            prompt: deltaPrompt,
+            prompt: cleanDelta,
             model,
             effort,
             chat_url: reuseChatUrl || "",
@@ -1435,6 +1655,7 @@ function createOpenAIRouter({
             retries: 1,
             quota_backoff: false,
             max_slots: maxConcurrency,
+            shouldEarlyStopText,
             onLateChatUrl,
             onStream: reuseStream,
             onRpcStart,
@@ -1452,9 +1673,10 @@ function createOpenAIRouter({
             // Single-account / last-candidate recovery: drop bloated/poisoned chat tab and retry once on a fresh new_chat!
             reuseQuotaFailed = true;
             r = null;
-          } else if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(String(err.code || err.message || ""))) {
+          } else if (err && /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(String(err.code || err.message || ""))) {
             throw err;
           } else {
+            // Includes AISTUDIO_GRPC_3 / PERMISSION_DENIED on a stale chat_url -> fall through to fresh new_chat!
             r = null;
           }
         }
@@ -1467,7 +1689,7 @@ function createOpenAIRouter({
           }
           if (!streamedInReuse && !signal?.aborted && classified.code === "QUOTA_EXHAUSTED" && allowQuotaBackoff) {
             reuseQuotaFailed = true;
-          } else if (streamedInReuse || signal?.aborted || /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT|PERMISSION_DENIED/.test(classified.code)) {
+          } else if (streamedInReuse || signal?.aborted || /QUOTA_EXHAUSTED|AUTH_REQUIRED|TIMEOUT/.test(classified.code)) {
             throw classified;
           }
         }
@@ -1479,16 +1701,17 @@ function createOpenAIRouter({
         }
       }
       const r = await mgr.runTask({
-        prompt: fullPrompt,
+        prompt: cleanFull,
         model,
         effort,
-        system: systemPrompt,
+        system: cleanSystem,
         files: allFiles,
         timeout_sec: timeoutSec,
         retries: 2,
         quota_backoff: allowQuotaBackoff,
         ...(quotaBackoffMs ? { quota_backoff_ms: quotaBackoffMs } : {}),
         max_slots: maxConcurrency,
+        shouldEarlyStopText,
         onLateChatUrl,
         onStream,
         onRpcStart,
@@ -1499,7 +1722,7 @@ function createOpenAIRouter({
     }
 
     const mgr = pool.get(provider, account);
-    const combinedPrompt = systemPrompt ? `[System Instructions]\n${systemPrompt}\n\n${fullPrompt}` : fullPrompt;
+    const combinedPrompt = cleanSystem ? `[System Instructions]\n${cleanSystem}\n\n${cleanFull}` : cleanFull;
     const r = await mgr.runTask({
       prompt: combinedPrompt,
       mode: "chat",
@@ -1576,6 +1799,9 @@ function createOpenAIRouter({
     const baseFullPrompt = formatTurnsForPrompt(turns, false);
     const fullPrompt = toolDirective ? `${baseFullPrompt}\n\n${toolDirective}` : baseFullPrompt;
     const allFiles = turns.flatMap((t) => t.files || []);
+
+    const hasActiveToolCalling = Boolean(tools.length && toolChoice !== "none");
+    const shouldEarlyStopText = hasActiveToolCalling ? (accumText) => inspectToolCallBoundaries(accumText) : null;
 
     const cfg = store.getConfig();
     const maxConcurrency = cfg.max_concurrency_per_account || DEFAULT_MAX_CONCURRENCY;
@@ -1777,6 +2003,7 @@ function createOpenAIRouter({
                 timeoutSec,
                 maxConcurrency,
                 allowQuotaBackoff: isLastCandidate && fallbackChain.length === 0,
+                shouldEarlyStopText,
                 onLateChatUrl,
                 onStream,
                 onRpcStart,
@@ -1909,6 +2136,7 @@ function createOpenAIRouter({
               timeoutSec,
               maxConcurrency,
               allowQuotaBackoff: fb.provider === "aistudio" && isLastFallback,
+              shouldEarlyStopText,
               onLateChatUrl,
               onStream: isStream && fb.provider === "aistudio" ? (d) => streamCtrl.onUpstreamDelta(d) : null,
               onRpcStart:
@@ -1994,34 +2222,41 @@ function createOpenAIRouter({
       }
 
       // Save multi-conversation prefix cache entry (with bounded tab turn/char counters) without clobbering sibling conversations!
+      // If upstream generation was early-aborted mid-stream (hallucinated <tool_result> / duplicate loop), evict that tab instead of reusing its partial UI state!
       if (usedProvider === "aistudio") {
-        const effectiveUrl = result.chat_url || lateChatUrl || "";
-        const navGen = Number(result.nav_gen || 0);
-        const assistantLen = (finalContent ? finalContent.length : 0) + JSON.stringify(parsedToolCalls || []).length;
-        const nextTabTurns = result.reused && matchedMatch ? matchedMatch.chatTurnsCount + matchedMatch.deltaTurns.length + 1 : 2;
-        const nextApproxChars =
-          result.reused && matchedMatch
-            ? matchedMatch.approxChars + matchedMatch.deltaTurns.reduce((s, t) => s + (t.text ? t.text.length : 0), 0) + assistantLen
-            : systemPrompt.length + fullPrompt.length + assistantLen;
-        savedPrefixAccount = usedAccount;
-        savedNavGen = navGen;
-        savedPrefixConvKey =
-          savePrefixEntry(usedAccount, {
-            convKey: matchedMatch ? matchedMatch.convKey : "",
-            chatUrl: effectiveUrl,
-            navGen,
-            slotId: result.slot_id ?? null,
-            modelId: usedModel,
-            effort: usedEffort,
-            systemHash,
-            sessionScope: reuseOpts.sessionScope,
-            turns,
-            assistantText: finalContent,
-            assistantToolCalls: parsedToolCalls,
-            chatTurnsCount: nextTabTurns,
-            approxChars: nextApproxChars,
-            reuseChat: reuseOpts.reuseChat,
-          }) || "";
+        if (result.early_stopped) {
+          if (matchedMatch && matchedMatch.convKey) {
+            deletePrefixEntry(usedAccount, matchedMatch.convKey);
+          }
+        } else {
+          const effectiveUrl = result.chat_url || lateChatUrl || "";
+          const navGen = Number(result.nav_gen || 0);
+          const assistantLen = (finalContent ? finalContent.length : 0) + JSON.stringify(parsedToolCalls || []).length;
+          const nextTabTurns = result.reused && matchedMatch ? matchedMatch.chatTurnsCount + matchedMatch.deltaTurns.length + 1 : 2;
+          const nextApproxChars =
+            result.reused && matchedMatch
+              ? matchedMatch.approxChars + matchedMatch.deltaTurns.reduce((s, t) => s + (t.text ? t.text.length : 0), 0) + assistantLen
+              : systemPrompt.length + fullPrompt.length + assistantLen;
+          savedPrefixAccount = usedAccount;
+          savedNavGen = navGen;
+          savedPrefixConvKey =
+            savePrefixEntry(usedAccount, {
+              convKey: matchedMatch ? matchedMatch.convKey : "",
+              chatUrl: effectiveUrl,
+              navGen,
+              slotId: result.slot_id ?? null,
+              modelId: usedModel,
+              effort: usedEffort,
+              systemHash,
+              sessionScope: reuseOpts.sessionScope,
+              turns,
+              assistantText: finalContent,
+              assistantToolCalls: parsedToolCalls,
+              chatTurnsCount: nextTabTurns,
+              approxChars: nextApproxChars,
+              reuseChat: reuseOpts.reuseChat,
+            }) || "";
+        }
       }
 
       const finish_reason = parsedToolCalls.length ? "tool_calls" : "stop";
@@ -2242,6 +2477,9 @@ module.exports = {
   buildToolSystemPrompt,
   buildResponseFormatPrompt,
   parseToolCalls,
+  parseLenientToolJson,
+  inspectToolCallBoundaries,
+  sanitizeOutboundUtf8,
   cleanJsonOutput,
   applyStopSequences,
   mapUsage,

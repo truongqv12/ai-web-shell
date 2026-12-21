@@ -1006,6 +1006,7 @@ class AIStudioTTSManager {
       onStream: body.onStream,
       onRpcStart: body.onRpcStart,
       onRetryBeforeStream: body.onRetryBeforeStream,
+      shouldEarlyStopText: body.shouldEarlyStopText,
       signal: body.signal,
       max_slots: body.max_slots,
     };

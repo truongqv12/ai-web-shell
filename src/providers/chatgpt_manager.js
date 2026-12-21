@@ -696,7 +696,9 @@ class ChatGPTWorkerManager {
 
     const ses = this.getSession();
     const chatgptCookies = await ses.cookies.get({ domain: "chatgpt.com" }).catch(() => []);
-    const hasSessionToken = chatgptCookies.some((c) => c.name.includes("next-auth.session-token"));
+    const hasSessionToken = chatgptCookies.some(
+      (c) => c.name.includes("next-auth.session-token") || c.name.includes("authjs.session-token")
+    );
 
     if (win) {
       url = win.webContents.getURL();

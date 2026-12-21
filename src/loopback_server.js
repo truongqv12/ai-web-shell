@@ -7,6 +7,7 @@ const { CaptureSession } = require("./capture");
 
 // Provider used to import cookies for each login family (AI Studio shares the Google/Gemini partition)
 const LOGIN_PROVIDER = { gemini: "gemini", aistudio: "gemini", google: "gemini", chatgpt: "chatgpt" };
+const resolvedFamilyForAdd = (provider) => (String(provider || "").toLowerCase() === "chatgpt" ? "chatgpt" : "google");
 const CAPTURE_DEFAULT_URL = {
   aistudio: "https://aistudio.google.com/prompts/new_chat",
   gemini: "https://gemini.google.com/app",
@@ -171,7 +172,9 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
           const r = registry.add(provider, name, { label: body.label || "" });
           onAccountsChanged();
           let shown = false;
-          if (body.show !== false) {
+          // Only show raw Electron window automatically if explicitly requested AND not Google
+          // (Google blocks interactive sign-in inside embedded Electron windows with answer/7675428!)
+          if (body.show === true && resolvedFamilyForAdd(provider) !== "google") {
             pool.get(provider, r.name).ensureMainWindow({ show: true });
             shown = true;
           }
@@ -179,9 +182,7 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
             ok: true,
             ...r,
             window_shown: shown,
-            next_step: shown
-              ? `Sign in inside the opened window (or run: ai-cli ${provider} import-cookies <file> --account ${r.name}).`
-              : `Run: ai-cli ${provider} show --account ${r.name}  (or import-cookies --account ${r.name})`,
+            next_step: `Run: ai-cli login ${provider} ${r.name}  (opens genuine Chrome without remote-debugging, then syncs cookies when you close Chrome)`,
           });
         }
         if (action === "remove") {
@@ -189,7 +190,9 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
           const disposed = await pool.disposeFamilyAccount(resolved.family, resolved.name);
           const r = registry.remove(provider, name);
           let purged = false;
-          if (body.purge_data) purged = await pool.clearPartitionData(r.partition);
+          if (body.purge_data !== false) purged = await pool.clearPartitionData(r.partition);
+          openai.clearCooldowns?.();
+          openai.clearPrefixCache?.();
           onAccountsChanged();
           return sendJson(res, 200, { ok: true, ...r, disposed_instances: disposed, data_purged: purged });
         }

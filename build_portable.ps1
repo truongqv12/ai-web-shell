@@ -1,6 +1,6 @@
 ﻿param(
     [switch]$Zip,
-    [string]$Version = "1.2.6"
+    [string]$Version = "1.2.7"
 )
 
 $ErrorActionPreference = "Stop"

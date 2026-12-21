@@ -137,7 +137,7 @@ Whenever consulting Gemini (`carbon` + `high`) or ChatGPT (`gpt-6.2` + `high`) f
 
 ## Login, Session Refresh, Capture & Real Self-Test
 ```powershell
-& $AI login gemini                      # 1-click Incognito+robots.txt trick: REAL Chrome (throwaway profile) → sign in → LSID snapshot → Chrome closed w/o logout → profile wiped
+& $AI login gemini                      # 2-phase genuine Chrome login (zero debugger during sign-in -> never blocked by Google answer/7675428): sign in -> close Chrome (or click Finish in UI) -> offline cookie snapshot -> profile wiped
 & $AI login gemini work --create        # create account 'work' + log it in
 & $AI login chatgpt alt --create
 & $AI selftest                          # login state of every account (cheap, no prompts)

@@ -1009,10 +1009,10 @@ class WorkerManager {
           : "none";
     const memory = this.getMemoryMetrics();
 
-    // With no live window (idle-evicted or never opened) there is nothing to probe, and reporting
-    // signed_in=false made healthy sessions look logged out. Fall back to the persisted cookies.
-    const signedInSource = win ? "window" : "cookies";
-    if (!win) signedIn = hasGeminiSid;
+    // Without a live window nothing was probed, so the login state is unknown rather than false.
+    // Cookies only prove a session was stored, not that the server still accepts it.
+    const signedInSource = win ? "window" : "unknown_no_window";
+    if (!win) signedIn = null;
 
     return {
       ok: true,
@@ -1024,6 +1024,7 @@ class WorkerManager {
       url,
       signed_in: signedIn,
       signed_in_source: signedInSource,
+      session_cookies_present: hasGeminiSid,
       has_editor: hasEditor,
       blocked_reason: blockedReason,
       active_model: activeModel,

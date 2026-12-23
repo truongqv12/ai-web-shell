@@ -731,6 +731,11 @@ class ChatGPTWorkerManager {
 
     const memory = this.getMemoryMetrics();
 
+    // No live window means nothing was probed; fall back to the persisted session cookie instead of
+    // reporting a healthy session as logged out.
+    const signedInSource = win ? "window" : "cookies";
+    if (!win) signedIn = hasSessionToken;
+
     return {
       ok: true,
       architecture: "single-window-persistent",
@@ -740,6 +745,7 @@ class ChatGPTWorkerManager {
       main_window_visible: Boolean(win && win.isVisible()),
       url,
       signed_in: signedIn,
+      signed_in_source: signedInSource,
       has_composer: hasComposer,
       blocked_reason: blockedReason,
       active_model_label: activeModelLabel,

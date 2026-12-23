@@ -1009,6 +1009,11 @@ class WorkerManager {
           : "none";
     const memory = this.getMemoryMetrics();
 
+    // With no live window (idle-evicted or never opened) there is nothing to probe, and reporting
+    // signed_in=false made healthy sessions look logged out. Fall back to the persisted cookies.
+    const signedInSource = win ? "window" : "cookies";
+    if (!win) signedIn = hasGeminiSid;
+
     return {
       ok: true,
       architecture: "single-window-persistent",
@@ -1018,6 +1023,7 @@ class WorkerManager {
       main_window_visible: Boolean(win && win.isVisible()),
       url,
       signed_in: signedIn,
+      signed_in_source: signedInSource,
       has_editor: hasEditor,
       blocked_reason: blockedReason,
       active_model: activeModel,

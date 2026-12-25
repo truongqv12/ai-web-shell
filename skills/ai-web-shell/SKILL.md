@@ -1,7 +1,7 @@
 ---
 name: ai-web-shell
 description: >-
-  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` (multi-account, 1-click Chrome login) for: (1) AI Studio Chat without API key using Google AI Pro/Ultra quota (`helium` fast / `neon` coding / `carbon` flagship, multi-slot parallel execution on 1 account, file upload via Drive, live `models`, `doctor`, async `submit`/`collect`/`read`, `--fallback`), (2) OpenAI-Compatible `/v1` API (`http://127.0.0.1:19450/v1`, persistent `openai.key`, Tray toggle, real-time JSPB RPC token SSE streaming, parallel multi-slot & multi-conversation LRU Prefix Reuse on 1 account, Tool-Call Shim, multi-account 429 rotation for Pi/OpenCode/Hermes/Cline/Roo/Continue/Cursor), (3) Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video + motion transfer, Lyria music, Deep Research, async Computer Tasks), (4) ChatGPT Web + Projects (GPT-6.2 / GPT-6 / GPT-5.6 Sol, Hybrid API, Create image, Web search, Deep research), AND (5) $0 Multi-Engine TTS (`ai-cli tts` via AI Studio 70 voices, ChatGPT 9 Neural voices, Gemini 0.3s direct). Zero MCP startup overhead. Use whenever the user asks to call Gemini, AI Studio, or ChatGPT, connect an OpenAI-compatible coding agent, manage accounts/login/cookies, synthesize $0 TTS, or generate images/Veo videos/Deep Research.
+  Unified zero-dependency Portable CLI (`ai-cli.cmd`) backed by ONE lazy-load `AIWebShell.exe` (multi-account, 1-click Chrome login) for: (1) AI Studio Chat without API key using Google AI Pro/Ultra quota (`helium` fast / `neon` coding / `carbon` flagship, `--system-file`, file upload via Drive, live `models`, `doctor`, async `submit`/`collect`/`read`, `--fallback`), (2) OpenAI-Compatible `/v1` API (`http://127.0.0.1:19450/v1`, persistent `openai.key`, Tray toggle, real-time JSPB RPC token SSE streaming, 4 parallel slots/account & LRU Prefix Reuse, Tool-Call Shim, multi-account 429 rotation for Pi/OpenCode/Hermes/Cline/Roo/Continue/Cursor & parallel batch translation), (3) Gemini Web Ultra/Pro (chat, coding, multi-ref image up to 10 files, Veo video + motion transfer, Lyria music, Deep Research, async Computer/VM Tasks), (4) ChatGPT Web + Projects (GPT-6.2 / GPT-6 / GPT-5.6 Sol, Hybrid API, Create image, Web search, Deep research), AND (5) $0 Multi-Engine TTS (`ai-cli tts` via AI Studio 70 voices with auto-chunking & multi-account 429 failover, ChatGPT 9 Neural voices, Gemini 0.3s direct). Zero MCP startup overhead. Use whenever the user asks to call Gemini, AI Studio, or ChatGPT, review UI/UX or architecture with highest/flagship models, run deep research, translate long SRT/scripts, connect an OpenAI-compatible coding agent, manage accounts/login/cookies, synthesize $0 TTS, or generate images/Veo videos/VM tasks.
 ---
 
 # AI Web Shell — Unified Portable CLI (`ai-cli`)
@@ -77,13 +77,21 @@ Whenever the user asks to use **"model xịn" / "model cao nhất" / "tư duy ca
 
 ## Provider Selection & Direct CLI Playbook (Chuyển ngữ cảnh đa nguồn)
 
-| Khi cần... | Dùng lệnh CLI trực tiếp |
+| Khi cần... | Đường chạy tối ưu (4 trụ cột Google + ChatGPT) |
 | --- | --- |
-| Chat/code nhanh, sạch, ăn quota Pro/Ultra, có `--system` & token usage thật | `ai-cli aistudio run --model helium\|neon\|carbon` (`-c`, `-f`, `--fallback gemini,chatgpt`) |
-| Đọc/nối tiếp chat có sẵn trên `gemini.google.com/app/<id>`, tạo ảnh/Veo video/nhạc/Deep Research/Nhiệm vụ | `ai-cli gemini read\|run\|submit\|check\|pull` |
-| Quản lý **Projects** dài hạn (Instructions + Sources), đọc nhanh <500ms, GPT-6.2 | `ai-cli chatgpt project-create\|project-add-files\|run --project` |
-| Xuất voiceover YouTube `$0` (70 giọng đa ngôn ngữ, batch `voice_script.json` `-14 LUFS`) | `ai-cli tts --script voice_script.json --loudnorm` |
-| Cắm vào Coding Agent ngoài (OpenCode, Hermes, Cline, Roo, Continue, Cursor) | `ai-cli openai start` → dùng `http://127.0.0.1:19450/v1` |
+| **Review UI/UX, kiến trúc, code review ("model cao nhất")** | `ai-cli aistudio run --model carbon --effort high --pack <ui-dir> --compress -f screen.png --prompt-file brief.txt --out-md out.md` *(hoặc `gemini` `carbon`/`high`, `chatgpt` `gpt-6.2`/`high` để đối chiếu chéo)* |
+| **Nghiên cứu sâu ("deep research / model cao nhất")** | Delegate subagent + async `submit` → `fetch`: `gemini submit --mode deep_research --model carbon --effort high` (10–35m) hoặc `chatgpt submit --mode deep_research --model gpt-6.2 --effort high` (3–10m); tra cứu nhanh có web dùng `aistudio run --model carbon --effort high --grounding` |
+| **Chat nhanh, lập plan gọn, dịch lẻ (1–60 dòng SRT + glossary `<50 KB`)** | `ai-cli aistudio run --model helium --effort minimal --no-grounding --system-file glossary.md --prompt-file batch.txt --out-md out.srt` *(~10.7s/60 dòng, 100% timecode; `-c` nối phiên overhead chỉ 0.13s, giữ chuỗi `<= 6–8` lượt để tránh phình `prompt_tokens`)* |
+| **Dịch hàng loạt cả tập (300–1.000+ dòng SRT / kịch bản)** | Gọi **OpenAI `/v1` API** (`http://127.0.0.1:19450/v1`, model `aistudio/helium:minimal`): cắt lô độc lập **60 dòng/lô**, mỗi lô kèm `system = glossary.md` + 3–5 dòng ngữ cảnh cuối lô trước → chạy **4 slot song song/tài khoản** + tự xoay tài khoản khi 429 (~30–40s cho 600 dòng) |
+| **Tác vụ nặng cần VM riêng, Veo video, tạo ảnh, đọc chat Gemini cũ** | `ai-cli gemini submit --mode task --tag <id>` → `check` (auto-approve) → `pull`; hoặc `gemini read\|run --mode image\|video\|music` |
+| **Xuất voiceover YouTube `$0` (bài dài 3.000+ từ)** | `ai-cli tts --text-file episode.txt --loudnorm` hoặc `ai-cli tts --script voice_script.json --loudnorm` *(tự cắt ~180 từ/đoạn, SHA-256 resume, tự xoay multi-account 429)* |
+| **Quản lý ChatGPT Projects dài hạn** | `ai-cli chatgpt project-create\|project-add-files\|run --project` |
+
+> **Quy tắc đẩy file tối ưu cho AI Agent (đã kiểm chứng thực tế):**
+> - **File chữ `< 50 KB`** (`.srt`, `.txt`, `.md`, `.json`, `glossary.md`): **KHÔNG dùng `-f` upload Drive** (mất oan `+5s` upload + xả file rác trong Google Drive). Nạp luật/glossary bằng `--system-file` và nội dung bằng `--prompt-file` → nhanh hơn ~30%, độ chính xác 100%.
+> - **Ảnh (`.png/.jpg`), Video (`.mp4`), Audio (`.wav/.mp3`), PDF:** dùng `-f <file>` (bắt buộc cho UI/UX review kèm screenshot).
+> - **Nhiều file source code:** dùng `--pack <dir> --compress` (tạo 1 file bundle duy nhất, không dán code vào prompt).
+> - **Không điều hướng Agent qua AI Studio `BUILD` (`/apps`):** `BUILD` không có thanh chỉnh `Thinking level` và chậm hơn `aistudio` CLI / `/v1` từ 4x–12x; giữ `BUILD` cho người dùng thao tác tay trên web.
 
 ### Ví dụ luồng CLI chuẩn: Chuyển 1 chat ý tưởng trên Gemini sang dự án/app chuyên nghiệp trên AI Studio
 
@@ -201,7 +209,7 @@ Each account is an isolated cookie profile (Electron partition). Google accounts
 | Coding / agent tasks | `& $AI aistudio run --model neon --effort medium --prompt-file brief.txt` |
 | Flagship / highest reasoning | `& $AI aistudio run --model carbon --effort high --prompt-file brief.txt` |
 | Attach files (text, code, images, PDF, audio, video) | `& $AI aistudio run -f spec.md -f mockup.png --model helium "Review"` |
-| System instructions / grounding | `& $AI aistudio run --system "You are..." --grounding "Prompt"` *(or `--no-grounding`)* |
+| System instructions / grounding | `& $AI aistudio run --system-file glossary.md --no-grounding --prompt-file batch.txt --out-md out.md` *(or `--system "..."` / `--grounding`)* |
 | Follow-up in the same chat | `& $AI aistudio run -c "Follow-up"` or `--chat-url "<chat_url from previous result>"` |
 | Async submit → collect / read | `& $AI aistudio submit "..."` → `& $AI aistudio collect --job-id <id> [-t 600]` · `& $AI aistudio read "<chat_url>"` |
 | List live models / check UI selectors | `& $AI aistudio models [--all] [--refresh]` · `& $AI aistudio doctor` |

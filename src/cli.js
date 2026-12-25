@@ -143,6 +143,7 @@ function parseArgs(argv) {
     else if (a === "--no-bundles") opts.noBundles = true;
     else if (a === "--live") opts.live = true;
     else if (a === "--system") opts.system = argv[++i];
+    else if (a === "--system-file") opts.systemFile = argv[++i];
     else if (a === "--retries") opts.retries = Number(argv[++i]);
     else if (a === "--fallback") opts.fallback = argv[++i];
     else if (a === "--all") opts.all = true;
@@ -255,6 +256,13 @@ function resolvePrompt(positional, opts) {
   return positional.join(" ").trim();
 }
 
+function resolveSystem(opts) {
+  const parts = [];
+  if (opts.systemFile) parts.push(fs.readFileSync(path.resolve(opts.systemFile), "utf-8").trim());
+  if (typeof opts.system === "string" && opts.system.trim()) parts.push(opts.system.trim());
+  return parts.filter(Boolean).join("\n\n");
+}
+
 function resolveChatTarget(rawTarget) {
   const q = String(rawTarget || "").trim();
   if (!q) return "";
@@ -353,8 +361,8 @@ Setup, Reverse-Engineering & Real Tests:
   login <gemini|chatgpt> [name] [--create]       1-click login via your REAL Chrome in a throwaway (Incognito-like) profile:
                                                    sign in -> robots.txt snapshot incl. LSID -> Chrome closed WITHOUT logout
                                                    -> profile wiped -> session lives only in the app (--create = add account)
-  aistudio run "<prompt>" [--model neon|helium|hydrogen|gemini-4-neon] [--effort minimal|low|medium|high|xhigh]
-               [--system "..."] [--grounding|--no-grounding] [--chat-url u | -c] [-f file ...] [--retries 2]
+  aistudio run "<prompt>" [--model neon|helium|carbon|gemini-4-neon] [--effort minimal|low|medium|high|xhigh]
+               [--system "..." | --system-file <file.md>] [--grounding|--no-grounding] [--chat-url u | -c] [-f file ...] [--retries 2]
                                                    AI Studio Playground chat, no API key (Pro/Ultra subscription tier)
   aistudio submit ... | collect --job-id <id> [--timeout s] | read <chat_url>
                                                    Async job: a timed-out collect keeps the job running (resume later)
@@ -705,7 +713,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           continue_chat: Boolean(opts.continueChat),
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
-          system: opts.system || "",
+          system: resolveSystem(opts),
           grounding: opts.grounding === undefined ? null : opts.grounding,
           retries: opts.retries,
         },
@@ -763,7 +771,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
           auto_approve: opts.noAutoApprove ? false : true,
-          system: opts.system || "",
+          system: resolveSystem(opts),
           grounding: opts.grounding === undefined ? null : opts.grounding,
           retries: opts.retries,
         },

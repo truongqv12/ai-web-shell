@@ -274,6 +274,11 @@ All 3 engines run at **`$0` cost** using your existing web logins (lazy-load: AI
   - **Female Documentary / Narrator**: `Tova` (*#1 verified warm France Inter/Arte female*), `Gacrux` (*mature*).
   - **Elderly / Witness / Character**: `Neno` (*deep velvety*), `Algenib` (*gravelly lower pitch*).
 - **Native Slow-Pacing Rule (No FFmpeg `atempo` distortion needed)**: Do NOT write numeric speeds like `"135 WPM"` in `--style` (TTS ignores numbers). Describe acoustic feel (`"Speak very slowly, softly, deliberately, long thoughtful silent pauses, never rush"`) + add `...` and paragraph breaks in text + set `pause_after_ms: 800-1200` between scenes in `voice_script.json`.
+- **Long-Form TTS Guardrails (3,000+ words / 15–30 min episodes at `$0`)**:
+  - **Optimal chunk size**: **150–200 words (~700–950 chars ≈ 45–55s WAV)** per scene. Never slice scripts into tiny `<80`-word fragments or pass `--cooldown 0` — tiny fragments waste RPM/RPD quota and risk hitting 429 limits.
+  - **Auto-chunking `.txt` files**: Passing a long `--text-file script.txt` to `aistudio` automatically splits it into balanced ~180-word scenes (`--chunk-words 180 --chunk-chars 950`, `--no-chunk` to disable), renders with `--cooldown 4` and `--timeout 180`, caches every scene by SHA-256 for zero-loss resume, and concatenates via FFmpeg (`--loudnorm` for `-14 LUFS`).
+  - **Auto-retry & Multi-Account 429 Rotation**: Both `--script` and auto-chunked `--text-file` automatically retry transient timeouts/errors (backoff) and **rotate across all registered Google accounts** on `quota`/`429`/`AUTH_REQUIRED` errors without losing cached scenes (pass `--no-rotate` to pin strictly to one account).
+  - **Zero-cost safety**: Always keep `No API key selected` on `/generate-speech` (never pass `--allow-api-key` for `$0` batch runs). Avoid routing long-form batch TTS through AI Studio Build App free API keys (strict daily RPD cap); use `/generate-speech` via `ai-cli tts`.
 
 ```powershell
 # List voices, styles & locales (pass --lang "English (US)" --limit 70 to fetch all 70 free AI Studio voices live)
@@ -283,14 +288,17 @@ All 3 engines run at **`$0` cost** using your existing web logins (lazy-load: AI
 # Expressive single-line TTS via AI Studio Gemini 3.8 Flash TTS ($0)
 & $AI tts "Dans un petit atelier de province... un ancien moulin..." --provider aistudio --voice Riko --style "Speak very slowly, softly, and deliberately in pure Metropolitan French. Contemplative Arte documentary narrator, long thoughtful pauses." --out .\out\intro.wav
 
+# Long-form .txt directly -> auto-chunk (~180 words/scene) + SHA-256 resume + multi-account 429 failover + FFmpeg -14 LUFS WAV
+& $AI tts --text-file .\episode_3000w.txt --voice Riko --style "Warm natural storyteller" --loudnorm --out .\ep01_audio
+
 # Instant 0.3-1.6s verbatim draft via Gemini direct RPC
 & $AI tts "Bonjour, test rapide." --provider gemini --lang fr-FR --out .\out\draft.mp3
 
 # Synthesize existing ChatGPT reply (0 LLM turns) or raw text with ChatGPT voice
 & $AI tts --provider chatgpt --voice orbit --chat-url "https://chatgpt.com/c/<uuid>" --out .\out\reply.mp3
 
-# Batch YouTube / Documentary episode (SHA-256 cache/resume + timeline.json + FFmpeg concat + -14 LUFS)
-& $AI tts --script .\voice_script.json --out .\ep01_audio --loudnorm
+# Batch YouTube / Documentary episode (SHA-256 cache/resume + auto retry/account rotation + timeline.json + FFmpeg -14 LUFS)
+& $AI tts --script .\voice_script.json --out .\ep01_audio --loudnorm --cooldown 4 --timeout 180
 
 # Open AI Studio window manually (e.g., to preview voices or check settings)
 & $AI tts show

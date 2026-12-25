@@ -10,7 +10,7 @@ const path = require("node:path");
 const { spawn, spawnSync } = require("node:child_process");
 const { packCodeContext } = require("./code_packer");
 const { loadSessions, findSession, upsertSession } = require("./session_store");
-const { runBatchTtsScript } = require("./tts_runner");
+const { runBatchTtsScript, runBatchTtsSpec, splitTextIntoTtsScenes } = require("./tts_runner");
 
 const PORT = Number(process.env.AI_SHELL_PORT || 19450);
 const APPDATA = process.env.APPDATA || path.join(process.env.USERPROFILE || process.env.HOME || ".", "AppData", "Roaming");
@@ -170,6 +170,11 @@ function parseArgs(argv) {
     else if (a === "--script") opts.script = argv[++i];
     else if (a === "--message-id") opts.messageId = argv[++i];
     else if (a === "--cooldown") opts.cooldownSec = Number(argv[++i]);
+    else if (a === "--chunk-words") opts.chunkWords = Number(argv[++i]);
+    else if (a === "--chunk-chars") opts.chunkChars = Number(argv[++i]);
+    else if (a === "--pause") opts.pauseMs = Number(argv[++i]);
+    else if (a === "--no-chunk") opts.noChunk = true;
+    else if (a === "--no-rotate") opts.noRotate = true;
     else if (a === "--loudnorm") opts.loudnorm = true;
     else if (a === "--no-cache") opts.noCache = true;
     else if (a === "--allow-api-key") opts.allowApiKey = true;
@@ -388,11 +393,13 @@ TTS Commands ($0 Speech Generation — AI Studio 2,000+ voices / ChatGPT 9 voice
                                                    List available voices, styles & locales across TTS engines
   tts "<text>" [--provider aistudio|gemini|chatgpt] [--voice <name>] [--style "..."] [--lang fr-FR] [--out <file>]
                                                    Synthesize single text ($0; default provider: aistudio)
-  tts --text-file <file.txt> [tts-options]         Synthesize UTF-8 text from file
+  tts --text-file <file.txt> [--chunk-words 180] [--out <dir|file.wav>] [--loudnorm] [--cooldown 4] [--no-rotate]
+                                                   Synthesize UTF-8 text from file (auto-chunks long files into ~180w scenes
+                                                   with SHA-256 resume, multi-account quota failover & FFmpeg concat)
   tts --chat-url <chatgpt_url> [--voice orbit]     Synthesize existing ChatGPT assistant reply (0 LLM turns)
-  tts --script <voice_script.json> [--out <dir>] [--loudnorm] [--no-cache] [--cooldown 4]
+  tts --script <voice_script.json> [--out <dir>] [--loudnorm] [--no-cache] [--cooldown 4] [--timeout 180] [--no-rotate]
                                                    Batch render multi-scene/multi-speaker script with SHA-256 resume,
-                                                   timeline.json & automatic FFmpeg concat (-14 LUFS with --loudnorm)
+                                                   auto retry/multi-account quota rotation, timeline.json & FFmpeg concat
   tts show | hide | status | warm | purge          Control lazy-load AI Studio TTS window (e.g. open Voice Design)
 
 Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
@@ -1202,10 +1209,34 @@ async function main() {
           break;
         }
 
+        const resolveTtsAccounts = async (prov) => {
+          const primary = resolveAccount(prov, opts);
+          if (opts.noRotate) return primary ? [primary] : [];
+          try {
+            const family = prov === "chatgpt" ? "chatgpt" : "google";
+            const accRes = await httpJson("GET", `/accounts?provider=${prov === "chatgpt" ? "chatgpt" : "gemini"}`, null, 8000);
+            const famObj = accRes?.families?.[family] || (accRes?.accounts ? accRes : null);
+            const list = Array.isArray(famObj?.accounts) ? famObj.accounts : [];
+            const defName = String(famObj?.default || "").trim().toLowerCase();
+            const ordered = [];
+            if (primary) ordered.push(primary);
+            else if (defName) ordered.push(defName);
+            for (const a of list) {
+              const n = String(a?.name || "").trim().toLowerCase();
+              if (n && !ordered.includes(n)) ordered.push(n);
+            }
+            return ordered;
+          } catch {
+            return primary ? [primary] : [];
+          }
+        };
+
         // Batch YouTube / documentary script mode
         if (opts.script) {
           await ensureShellRunning(true);
-          const tSec = Number(opts.timeoutSec || 120);
+          const scriptProv = String(opts.provider || "aistudio").toLowerCase();
+          const tSec = Number(opts.timeoutSec || (scriptProv === "aistudio" ? 180 : 120));
+          const ttsAccounts = await resolveTtsAccounts(scriptProv);
           out = await runBatchTtsScript({
             scriptPath: opts.script,
             providerOverride: opts.provider || "",
@@ -1218,13 +1249,15 @@ async function main() {
             cooldownSec: opts.cooldownSec,
             timeoutSec: tSec,
             allowApiKey: Boolean(opts.allowApiKey),
-            callProviderTts: (prov, payload) =>
-              httpJson("POST", `/api/${prov}/tts`, { account: resolveAccount(prov, opts), ...payload }, (tSec + 120) * 1000),
+            accounts: ttsAccounts,
+            maxRetries: Number.isFinite(opts.retries) ? opts.retries : 2,
+            callProviderTts: (prov, payload, acc) =>
+              httpJson("POST", `/api/${prov}/tts`, { account: acc || resolveAccount(prov, opts), ...payload }, (tSec + 120) * 1000),
           });
           break;
         }
 
-        // Single-shot TTS mode
+        // Single-shot or auto-chunked long-form TTS mode
         let text = "";
         if (opts.textFile) text = fs.readFileSync(path.resolve(opts.textFile), "utf-8").trim();
         else if (typeof opts.text === "string" && opts.text.length > 0) text = opts.text;
@@ -1242,6 +1275,88 @@ async function main() {
           throw new Error('Usage: ai-cli tts "<text>" [--provider aistudio|gemini|chatgpt] [--voice <name>] [--style "..."] [--out <file>] OR ai-cli tts --script <voice_script.json>');
         }
 
+        // Auto-chunk long text for AI Studio (e.g. 3,000-word .txt files) into ~180-word scenes with resume + multi-account rotation
+        const chunkWords = Number(opts.chunkWords || 180);
+        const chunkChars = Number(opts.chunkChars || 950);
+        const wordCount = text ? text.split(/\s+/).filter(Boolean).length : 0;
+        const shouldAutoChunk =
+          provider === "aistudio" &&
+          !opts.noChunk &&
+          Boolean(text) &&
+          (Boolean(opts.chunkWords) ||
+            Boolean(opts.chunkChars) ||
+            Boolean(opts.loudnorm) ||
+            wordCount > chunkWords ||
+            text.length > chunkChars);
+
+        if (shouldAutoChunk) {
+          const autoScenes = splitTextIntoTtsScenes(text, {
+            maxWords: chunkWords,
+            maxChars: chunkChars,
+            pauseAfterMs: Number(opts.pauseMs ?? 450),
+          });
+          if (autoScenes.length > 1 || opts.loudnorm) {
+            await ensureShellRunning(true);
+            const tSec = Number(opts.timeoutSec || 180);
+            const ttsAccounts = await resolveTtsAccounts("aistudio");
+            const explicitWavOut = opts.outDir && /\.wav$/i.test(opts.outDir) ? path.resolve(opts.outDir) : "";
+            const baseName = opts.textFile
+              ? path.basename(opts.textFile, path.extname(opts.textFile))
+              : explicitWavOut
+                ? path.basename(explicitWavOut, ".wav")
+                : `tts_aistudio_${Date.now()}`;
+            const batchOutDir = explicitWavOut
+              ? path.join(path.dirname(explicitWavOut), `${baseName}_chunks`)
+              : opts.outDir
+                ? path.resolve(opts.outDir)
+                : opts.textFile
+                  ? path.join(path.dirname(path.resolve(opts.textFile)), `${baseName}_tts`)
+                  : path.join(path.dirname(DEFAULT_PACK_DIR), "tts", baseName);
+            const batchRes = await runBatchTtsSpec({
+              spec: {
+                episode_id: baseName,
+                provider: "aistudio",
+                lang: opts.lang || "vi-VN",
+                default_pause_ms: Number(opts.pauseMs ?? 450),
+                speakers: {
+                  narrator: {
+                    voice: opts.voice || opts.speaker1Voice || "",
+                    default_style: opts.ttsStyle || "",
+                  },
+                },
+                scenes: autoScenes.map((sc) => ({
+                  id: sc.id,
+                  speaker: "narrator",
+                  text: sc.text,
+                  pause_after_ms: sc.pause_after_ms,
+                })),
+              },
+              baseOutDir: batchOutDir,
+              providerOverride: "aistudio",
+              voiceOverride: opts.voice || opts.speaker1Voice || "",
+              langOverride: opts.lang || "",
+              loudnorm: Boolean(opts.loudnorm),
+              noCache: Boolean(opts.noCache),
+              cooldownSec: opts.cooldownSec,
+              timeoutSec: tSec,
+              allowApiKey: Boolean(opts.allowApiKey),
+              accounts: ttsAccounts,
+              maxRetries: Number.isFinite(opts.retries) ? opts.retries : 2,
+              callProviderTts: (prov, payload, acc) =>
+                httpJson("POST", `/api/${prov}/tts`, { account: acc || resolveAccount(prov, opts), ...payload }, (tSec + 120) * 1000),
+            });
+            if (explicitWavOut && batchRes.master && batchRes.master.ok && batchRes.master.file_path && fs.existsSync(batchRes.master.file_path)) {
+              fs.mkdirSync(path.dirname(explicitWavOut), { recursive: true });
+              fs.copyFileSync(batchRes.master.file_path, explicitWavOut);
+              batchRes.file_path = explicitWavOut;
+            } else if (batchRes.master && batchRes.master.ok && batchRes.master.file_path) {
+              batchRes.file_path = batchRes.master.file_path;
+            }
+            out = { auto_chunked: true, chunk_words: chunkWords, chunk_chars: chunkChars, ...batchRes };
+            break;
+          }
+        }
+
         let outputPath = "";
         if (opts.outDir) {
           const absOut = path.resolve(opts.outDir);
@@ -1254,27 +1369,42 @@ async function main() {
           }
         }
 
-        const tSec = Number(opts.timeoutSec || (provider === "gemini" ? 30 : 120));
+        const tSec = Number(opts.timeoutSec || (provider === "gemini" ? 30 : provider === "aistudio" ? 180 : 120));
         await ensureShellRunning(true);
 
         if (provider === "aistudio") {
-          out = await httpJson(
-            "POST",
-            "/api/aistudio/tts",
-            {
-              text,
-              voice: opts.voice || opts.speaker1Voice || "",
-              lang: opts.lang || "",
-              style: opts.ttsStyle || "",
-              speaker1_voice: opts.speaker1Voice || "",
-              speaker2_voice: opts.speaker2Voice || "",
-              output_path: outputPath,
-              timeout_sec: tSec,
-              allow_api_key: Boolean(opts.allowApiKey),
-              account: resolveAccount("aistudio", opts),
-            },
-            (tSec + 120) * 1000
-          );
+          const ttsAccounts = await resolveTtsAccounts("aistudio");
+          const candidates = ttsAccounts.length > 0 ? ttsAccounts : [resolveAccount("aistudio", opts)];
+          let lastErr = null;
+          for (let ai = 0; ai < candidates.length; ai++) {
+            try {
+              out = await httpJson(
+                "POST",
+                "/api/aistudio/tts",
+                {
+                  text,
+                  voice: opts.voice || opts.speaker1Voice || "",
+                  lang: opts.lang || "",
+                  style: opts.ttsStyle || "",
+                  speaker1_voice: opts.speaker1Voice || "",
+                  speaker2_voice: opts.speaker2Voice || "",
+                  output_path: outputPath,
+                  timeout_sec: tSec,
+                  allow_api_key: Boolean(opts.allowApiKey),
+                  account: candidates[ai],
+                },
+                (tSec + 120) * 1000
+              );
+              lastErr = null;
+              break;
+            } catch (err) {
+              lastErr = err;
+              const msg = err instanceof Error ? err.message : String(err);
+              const isRotatable = /\b429\b|quota|rate\s*limit|resource_exhausted|limit exceeded|AUTH_REQUIRED/i.test(msg);
+              if (!isRotatable || ai >= candidates.length - 1) throw err;
+            }
+          }
+          if (lastErr) throw lastErr;
         } else if (provider === "gemini") {
           out = await httpJson(
             "POST",

@@ -1220,7 +1220,7 @@ class AIStudioChat {
     kind,
     trigger,
     timeoutMs,
-    { retry = null, onStream = null, onRpcStart = null, shouldEarlyStopText = null, signal = null } = {}
+    { retry = null, onStream = null, onRpcStart = null, shouldEarlyStopText = null, signal = null, progress = null } = {}
   ) {
     await slot.ensureStreamHook();
     const wc = slot.win.webContents;
@@ -1232,6 +1232,20 @@ class AIStudioChat {
     let parser = kind === "generate" ? createIncrementalGenerateParser(onStream) : null;
     const rawChunks = [];
 
+    const syncProgress = () => {
+      if (!progress) return;
+      progress.rpc_started = Boolean(activeRpcId);
+      progress.last_status = lastStatus;
+      if (kind === "generate" && parser) {
+        const snap = parser.snapshot();
+        progress.chunks_received = snap.chunksParsed;
+        progress.thought_chars = snap.thoughts.length;
+        progress.text_chars = snap.text.length;
+      } else {
+        progress.chunks_received = rawChunks.length;
+      }
+    };
+
     let timer = null;
     let watchdog = null;
     let onGone = null;
@@ -1242,17 +1256,19 @@ class AIStudioChat {
       if (signal?.aborted) {
         return reject(new AIStudioError("AISTUDIO_ABORTED", "Request aborted by client", { retryable: false }));
       }
-      timer = setTimeout(
-        () =>
-          reject(
-            new AIStudioError(
-              "AISTUDIO_RPC_TIMEOUT",
-              `no ${kind} response after ${Math.round(timeoutMs / 1000)}s`,
-              { retryable: !activeRpcId }
-            )
-          ),
-        timeoutMs
-      );
+      timer = setTimeout(() => {
+        syncProgress();
+        const diag = progress
+          ? ` (rpc_started=${progress.rpc_started}, chunks=${progress.chunks_received}, thought_chars=${progress.thought_chars}, text_chars=${progress.text_chars})`
+          : "";
+        reject(
+          new AIStudioError(
+            "AISTUDIO_RPC_TIMEOUT",
+            `no ${kind} response after ${Math.round(timeoutMs / 1000)}s${diag}`,
+            { retryable: !activeRpcId, progress: progress ? { ...progress } : undefined }
+          )
+        );
+      }, timeoutMs);
       onGone = () => reject(new AIStudioError("AISTUDIO_PAGE_UNRESPONSIVE", "renderer exited during RPC", { retryable: true }));
       wc.once("render-process-gone", onGone);
 
@@ -1295,6 +1311,15 @@ class AIStudioChat {
           tier = ev.tier || tier;
           rawChunks.length = 0;
           if (kind === "generate") parser = createIncrementalGenerateParser(onStream);
+          if (progress) {
+            progress.rpc_started = true;
+            progress.rpc_started_at = Date.now();
+            progress.last_chunk_at = null;
+            progress.chunks_received = 0;
+            progress.thought_chars = 0;
+            progress.text_chars = 0;
+            progress.last_status = 0;
+          }
           if (onRpcStart) {
             try {
               onRpcStart({ rpcId: ev.rpcId, tier });
@@ -1306,8 +1331,10 @@ class AIStudioChat {
         if (ev.status) lastStatus = ev.status;
 
         if (ev.type === "chunk" && ev.delta) {
+          if (progress) progress.last_chunk_at = Date.now();
           if (kind === "generate" && parser) {
             parser.feed(ev.delta);
+            syncProgress();
             if (shouldEarlyStopText && !earlyStopInfo) {
               const snapNow = parser.snapshot();
               if (snapNow.text && snapNow.text.includes("</tool_call>")) {
@@ -1470,6 +1497,15 @@ class AIStudioChat {
     };
 
     state.phase = "generating";
+    state.progress = {
+      rpc_started: false,
+      rpc_started_at: null,
+      last_chunk_at: null,
+      chunks_received: 0,
+      thought_chars: 0,
+      text_chars: 0,
+      last_status: 0,
+    };
     const tSubmit = Date.now();
     let streamedAny = false;
     const wrappedStream =
@@ -1488,6 +1524,7 @@ class AIStudioChat {
         onRpcStart,
         shouldEarlyStopText,
         signal,
+        progress: state.progress,
       });
     } catch (err) {
       // Never retry on top of an attempt that already streamed partial tokens to the caller!
@@ -1601,7 +1638,13 @@ class AIStudioChat {
       retries: Math.max(0, Math.min(5, Number(input.retries ?? 2))),
       quotaBackoff: input.quota_backoff !== false && !input.continue_chat,
       quotaBackoffMs: Array.isArray(input.quota_backoff_ms) ? input.quota_backoff_ms : [15000, 30000],
-      rpcTimeoutMs: Math.max(30, Number(input.rpc_timeout_sec || input.timeout_sec || 900)) * 1000,
+      // Decouple underlying RPC lifetime from collect()'s wait timeout:
+      // Unless rpc_timeout_sec is explicitly set (e.g. /v1 HTTP gateway), keep the RPC alive up to 900s (15m)
+      // so a timed-out `run`/`collect` genuinely stays in_progress and can be resumed via `collect`/`fetch`.
+      rpcTimeoutMs:
+        (input.rpc_timeout_sec
+          ? Math.max(30, Number(input.rpc_timeout_sec))
+          : Math.max(900, Number(input.timeout_sec || 0))) * 1000,
       tag: input.tag || "",
       onLateChatUrl: typeof input.onLateChatUrl === "function" ? input.onLateChatUrl : null,
       onStream: typeof input.onStream === "function" ? input.onStream : null,
@@ -1636,6 +1679,16 @@ class AIStudioChat {
       model: opts.modelId || null,
       chatUrl: "",
       slotId: null,
+      rpcTimeoutSec: Math.round(opts.rpcTimeoutMs / 1000),
+      progress: {
+        rpc_started: false,
+        rpc_started_at: null,
+        last_chunk_at: null,
+        chunks_received: 0,
+        thought_chars: 0,
+        text_chars: 0,
+        last_status: 0,
+      },
     };
     this.jobs.set(job.id, job);
     this._pruneJobs();
@@ -1792,6 +1845,25 @@ class AIStudioChat {
     setTimeout(tick, 300);
   }
 
+  _formatJobProgress(job) {
+    const p = job && job.progress;
+    const now = Date.now();
+    if (!p) return null;
+    return {
+      rpc_started: Boolean(p.rpc_started),
+      chunks_received: Number(p.chunks_received || 0),
+      thought_chars: Number(p.thought_chars || 0),
+      text_chars: Number(p.text_chars || 0),
+      last_status: Number(p.last_status || 0),
+      elapsed_sec: job.createdAt ? Math.round((now - job.createdAt) / 1000) : null,
+      idle_sec: p.last_chunk_at
+        ? Math.round((now - p.last_chunk_at) / 1000)
+        : p.rpc_started_at
+          ? Math.round((now - p.rpc_started_at) / 1000)
+          : null,
+    };
+  }
+
   async collect({ job_id = "", timeout_sec = 180 } = {}) {
     const job = this.jobs.get(job_id);
     if (!job) {
@@ -1825,6 +1897,7 @@ class AIStudioChat {
         attempts: job.attempts,
         retryable: Boolean(e.retryable),
         daily_quota: Boolean(e.dailyQuota),
+        progress: this._formatJobProgress(job),
       };
     }
     upsertSession({ job_id, provider: "aistudio", mode: "chat", status: "timed_out", chat_url: job.chatUrl || undefined });
@@ -1838,6 +1911,8 @@ class AIStudioChat {
       error_code: "TIMEOUT",
       phase: job.phase,
       slot_id: job.slotId,
+      rpc_timeout_sec: job.rpcTimeoutSec || 900,
+      progress: this._formatJobProgress(job),
       attempts: job.attempts,
       chat_url: job.chatUrl || null,
       resume_hint: `ai-cli aistudio collect --job-id ${job_id} --timeout 600`,
@@ -1857,6 +1932,7 @@ class AIStudioChat {
       slot_id: j.slotId,
       model: j.model,
       attempts: j.attempts.length,
+      progress: this._formatJobProgress(j),
       created_at: new Date(j.createdAt).toISOString(),
     }));
   }

@@ -202,6 +202,7 @@ function parseArgs(argv) {
     else if (a === "--limit" || a === "-l") opts.limit = Number(argv[++i]);
     else if (a === "--offset") opts.offset = Number(argv[++i]);
     else if (a === "--timeout" || a === "-t") opts.timeoutSec = Number(argv[++i]);
+    else if (a === "--rpc-timeout") opts.rpcTimeoutSec = Number(argv[++i]);
     else if (a === "--dry-run") opts.dryRun = true;
     else if (a === "--http-cache") opts.clearHttpCache = true;
     else if (a === "--evict") opts.evict = true;
@@ -746,6 +747,7 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           system: resolveSystem(opts),
           grounding: opts.grounding === undefined ? null : opts.grounding,
           retries: opts.retries,
+          ...(opts.rpcTimeoutSec ? { rpc_timeout_sec: opts.rpcTimeoutSec } : {}),
         },
         120000
       );
@@ -782,7 +784,9 @@ async function runProviderCmd(provider, cmd, positional, opts) {
         mode,
         inlinePrompt: Boolean(opts.inlinePrompt) || provider === "aistudio",
       });
-      const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : 180));
+      const resolvedModel = opts.model !== undefined ? opts.model : defs.model;
+      const isCarbonModel = provider === "aistudio" && /\bcarbon\b/i.test(String(resolvedModel || ""));
+      const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : isCarbonModel ? 360 : 180));
       await ensureShellRunning(true);
       const res = await call(
         "POST",
@@ -791,13 +795,14 @@ async function runProviderCmd(provider, cmd, positional, opts) {
           prompt,
           mode,
           files,
-          model: opts.model !== undefined ? opts.model : defs.model,
+          model: resolvedModel,
           effort: opts.effort !== undefined ? opts.effort : defs.effort,
           project: opts.project || "",
           chat_url: resolveChatTarget(opts.chatUrl || ""),
           continue_chat: Boolean(opts.continueChat),
           output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
           timeout_sec: tSec,
+          ...(opts.rpcTimeoutSec ? { rpc_timeout_sec: opts.rpcTimeoutSec } : {}),
           dry_run: Boolean(opts.dryRun),
           tag: opts.tag || "",
           auto_approve: opts.noAutoApprove ? false : true,

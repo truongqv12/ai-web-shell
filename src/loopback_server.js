@@ -5,8 +5,8 @@ const path = require("node:path");
 const { loginWithChrome } = require("./chrome_login");
 const { CaptureSession } = require("./capture");
 
-// Provider used to import cookies for each login family (AI Studio shares the Google/Gemini partition)
-const LOGIN_PROVIDER = { gemini: "gemini", aistudio: "gemini", google: "gemini", chatgpt: "chatgpt" };
+// Provider used to import cookies for each login family (AI Studio & Colab share the Google/Gemini partition)
+const LOGIN_PROVIDER = { gemini: "gemini", aistudio: "gemini", colab: "gemini", google: "gemini", chatgpt: "chatgpt" };
 const resolvedFamilyForAdd = (provider) => (String(provider || "").toLowerCase() === "chatgpt" ? "chatgpt" : "google");
 const CAPTURE_DEFAULT_URL = {
   aistudio: "https://aistudio.google.com/prompts/new_chat",
@@ -270,7 +270,7 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
       }
 
       // ==================== PROVIDER-SCOPED ROUTES: /api/:provider/... ====================
-      const m = urlPath.match(/^\/api\/(gemini|chatgpt|aistudio)(\/.*)$/);
+      const m = urlPath.match(/^\/api\/(gemini|chatgpt|aistudio|colab)(\/.*)$/);
       if (!m) {
         return sendJson(res, 404, { ok: false, error: `Unknown route: ${urlPath}` });
       }
@@ -324,6 +324,14 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
         const query = u.searchParams.get("q") || "";
         const limit = Number(u.searchParams.get("limit") || 60);
         return sendJsonAcc(res, 200, await mgr.listVoices({ lang, query, limit }));
+      }
+      if (providerName === "colab" && req.method === "GET") {
+        if (subPath === "/usage") return sendJsonAcc(res, 200, await mgr.getUsage());
+        if (subPath === "/assignments") return sendJsonAcc(res, 200, await mgr.listAssignments());
+        if (subPath === "/ls") {
+          const u = new URL(req.url, `http://127.0.0.1:${port}`);
+          return sendJsonAcc(res, 200, await mgr.listFiles(u.searchParams.get("path") || "content"));
+        }
       }
 
       if (req.method !== "POST") {
@@ -396,6 +404,7 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
         return sendJsonAcc(res, 200, await mgr.collectJob(body));
       }
       if (subPath === "/run") {
+        if (providerName === "colab") return sendJsonAcc(res, 200, await mgr.runJob(body || {}));
         return sendJsonAcc(res, 200, await mgr.runTask(body));
       }
       if (subPath === "/close-job") {
@@ -461,6 +470,18 @@ function startLoopbackServer({ port, userDataDir, outDir = "", pool, registry, g
           );
         }
         if (subPath === "/project/add-files") return sendJsonAcc(res, 200, await mgr.addProjectFiles(body.project, body.files));
+      }
+
+      // Google Colab Runtime routes
+      if (providerName === "colab") {
+        if (subPath === "/assign") return sendJsonAcc(res, 200, await mgr.assignRuntime(body || {}));
+        if (subPath === "/unassign") return sendJsonAcc(res, 200, await mgr.unassignRuntime(body.endpoint || ""));
+        if (subPath === "/ls") return sendJsonAcc(res, 200, await mgr.listFiles(body.path || "content"));
+        if (subPath === "/upload") return sendJsonAcc(res, 200, await mgr.uploadPath(body.local_path, body.remote_path || ""));
+        if (subPath === "/download") return sendJsonAcc(res, 200, await mgr.downloadPath(body.remote_path, body.local_path || ""));
+        if (subPath === "/rm") return sendJsonAcc(res, 200, await mgr.deleteRemotePath(body.remote_path));
+        if (subPath === "/exec") return sendJsonAcc(res, 200, await mgr.execCode(body || {}));
+        if (subPath === "/run") return sendJsonAcc(res, 200, await mgr.runJob(body || {}));
       }
 
       return sendJsonAcc(res, 404, { ok: false, error: `Unknown route: ${urlPath}` });

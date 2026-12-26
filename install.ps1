@@ -12,14 +12,23 @@ $ScriptPath = if ($PSCommandPath) { $PSCommandPath } elseif ($MyInvocation.MyCom
 $InstallDir = if ($ScriptPath) { Split-Path -Parent $ScriptPath } else { "" }
 $CliPath = if ($InstallDir) { Join-Path $InstallDir "ai-cli.cmd" } else { "" }
 
-# Locate bundled skill (supports both new 'skills\' and legacy 'skill\' layouts)
-$SkillFile = ""
+# Locate bundled skills (supports both new 'skills\<name>\SKILL.md' and legacy 'skill\ai-web-shell\SKILL.md')
+$BundledSkills = @()
 if ($InstallDir) {
-    foreach ($cand in @(
-        (Join-Path $InstallDir "skills\ai-web-shell\SKILL.md"),
-        (Join-Path $InstallDir "skill\ai-web-shell\SKILL.md")
-    )) {
-        if (Test-Path $cand) { $SkillFile = $cand; break }
+    $SkillsRoot = Join-Path $InstallDir "skills"
+    if (Test-Path $SkillsRoot) {
+        foreach ($dir in (Get-ChildItem -LiteralPath $SkillsRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name)) {
+            $md = Join-Path $dir.FullName "SKILL.md"
+            if (Test-Path $md) {
+                $BundledSkills += [PSCustomObject]@{ Name = $dir.Name; File = $md }
+            }
+        }
+    }
+    if ($BundledSkills.Count -eq 0) {
+        $legacy = Join-Path $InstallDir "skill\ai-web-shell\SKILL.md"
+        if (Test-Path $legacy) {
+            $BundledSkills += [PSCustomObject]@{ Name = "ai-web-shell"; File = $legacy }
+        }
     }
 }
 
@@ -96,73 +105,78 @@ if (-not $SkillOnly) {
     }
 }
 
-# 3. Install Skill into canonical folder and link to all detected AI coding agents
-if (-not $SkillFile) {
-    throw "Bundled skills\ai-web-shell\SKILL.md not found."
+# 3. Install bundled Skill(s) into canonical folder and link to all detected AI coding agents
+if ($BundledSkills.Count -eq 0) {
+    throw "No bundled skills\<name>\SKILL.md found under $InstallDir."
 }
 
-# Determine canonical primary dir without breaking existing dev junctions
-$GeminiConfigSkill = Join-Path $env:USERPROFILE ".gemini\config\skills\ai-web-shell"
-$GeminiAgySkill    = Join-Path $env:USERPROFILE ".gemini\antigravity\skills\ai-web-shell"
-$UniversalSkill    = Join-Path $env:USERPROFILE ".agents\skills\ai-web-shell"
-
-$PrimarySkillDir = $UniversalSkill
-if ((Test-Path $GeminiConfigSkill) -and -not ((Get-Item $GeminiConfigSkill).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-    $PrimarySkillDir = $GeminiConfigSkill
-} elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini\config")) {
-    $PrimarySkillDir = $GeminiConfigSkill
+$ExtraRoots = @(
+    (Join-Path $env:USERPROFILE ".agents\skills"),
+    (Join-Path $env:USERPROFILE ".claude\skills"),
+    (Join-Path $env:USERPROFILE ".codex\skills"),
+    (Join-Path $env:USERPROFILE ".cursor\skills")
+)
+if (Test-Path (Join-Path $env:USERPROFILE ".gemini\config")) {
+    $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\config\skills")
 } elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini\antigravity")) {
-    $PrimarySkillDir = $GeminiAgySkill
+    $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\antigravity\skills")
+} elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini")) {
+    $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\skills")
 }
+$ExtraRoots = $ExtraRoots | Select-Object -Unique
 
-New-Item -ItemType Directory -Path $PrimarySkillDir -Force | Out-Null
-Copy-Item -Path $SkillFile -Destination (Join-Path $PrimarySkillDir "SKILL.md") -Force
-Write-Host "[3/3] Installed Skill -> $PrimarySkillDir" -ForegroundColor Green
+foreach ($sk in $BundledSkills) {
+    $skillName = $sk.Name
+    $skillFile = $sk.File
 
-if ($AllAgents) {
-    $ExtraRoots = @(
-        (Join-Path $env:USERPROFILE ".agents\skills"),
-        (Join-Path $env:USERPROFILE ".claude\skills"),
-        (Join-Path $env:USERPROFILE ".codex\skills"),
-        (Join-Path $env:USERPROFILE ".cursor\skills")
-    )
+    # Determine canonical primary dir without breaking existing dev junctions
+    $GeminiConfigSkill = Join-Path $env:USERPROFILE ".gemini\config\skills\$skillName"
+    $GeminiAgySkill    = Join-Path $env:USERPROFILE ".gemini\antigravity\skills\$skillName"
+    $UniversalSkill    = Join-Path $env:USERPROFILE ".agents\skills\$skillName"
 
-    # Also ensure one Gemini root is linked if Primary was universal
-    if (Test-Path (Join-Path $env:USERPROFILE ".gemini\config")) {
-        $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\config\skills")
+    $PrimarySkillDir = $UniversalSkill
+    if ((Test-Path $GeminiConfigSkill) -and -not ((Get-Item $GeminiConfigSkill).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        $PrimarySkillDir = $GeminiConfigSkill
+    } elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini\config")) {
+        $PrimarySkillDir = $GeminiConfigSkill
     } elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini\antigravity")) {
-        $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\antigravity\skills")
-    } elseif (Test-Path (Join-Path $env:USERPROFILE ".gemini")) {
-        $ExtraRoots += (Join-Path $env:USERPROFILE ".gemini\skills")
+        $PrimarySkillDir = $GeminiAgySkill
     }
 
-    foreach ($root in ($ExtraRoots | Select-Object -Unique)) {
-        $parentRoot = Split-Path -Parent $root
-        $isUniversal = ($root -eq (Join-Path $env:USERPROFILE ".agents\skills"))
-        if ($isUniversal -or (Test-Path $parentRoot)) {
-            $dst = Join-Path $root "ai-web-shell"
-            if ($dst.TrimEnd("\").ToLower() -eq $PrimarySkillDir.TrimEnd("\").ToLower()) {
-                continue
-            }
-            New-Item -ItemType Directory -Path $root -Force | Out-Null
-            if (-not (Test-Path $dst)) {
-                cmd /c mklink /J "$dst" "$PrimarySkillDir" | Out-Null
-                Write-Host "      Linked Junction -> $dst" -ForegroundColor Green
-            } else {
-                $item = Get-Item $dst -ErrorAction SilentlyContinue
-                if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                    Write-Host "      Junction already active -> $dst" -ForegroundColor DarkGray
+    New-Item -ItemType Directory -Path $PrimarySkillDir -Force | Out-Null
+    Copy-Item -Path $skillFile -Destination (Join-Path $PrimarySkillDir "SKILL.md") -Force
+    Write-Host "[3/3] Installed Skill ($skillName) -> $PrimarySkillDir" -ForegroundColor Green
+
+    if ($AllAgents) {
+        foreach ($root in $ExtraRoots) {
+            $parentRoot = Split-Path -Parent $root
+            $isUniversal = ($root -eq (Join-Path $env:USERPROFILE ".agents\skills"))
+            if ($isUniversal -or (Test-Path $parentRoot)) {
+                $dst = Join-Path $root $skillName
+                if ($dst.TrimEnd("\").ToLower() -eq $PrimarySkillDir.TrimEnd("\").ToLower()) {
+                    continue
+                }
+                New-Item -ItemType Directory -Path $root -Force | Out-Null
+                if (-not (Test-Path $dst)) {
+                    cmd /c mklink /J "$dst" "$PrimarySkillDir" | Out-Null
+                    Write-Host "      Linked Junction -> $dst" -ForegroundColor Green
                 } else {
-                    Copy-Item -Path $SkillFile -Destination (Join-Path $dst "SKILL.md") -Force
-                    Write-Host "      Updated existing Skill -> $dst" -ForegroundColor Green
+                    $item = Get-Item $dst -ErrorAction SilentlyContinue
+                    if ($item -and ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                        Write-Host "      Junction already active -> $dst" -ForegroundColor DarkGray
+                    } else {
+                        Copy-Item -Path $skillFile -Destination (Join-Path $dst "SKILL.md") -Force
+                        Write-Host "      Updated existing Skill -> $dst" -ForegroundColor Green
+                    }
                 }
             }
         }
     }
 }
 
+$InstalledNames = ($BundledSkills | ForEach-Object { "'$($_.Name)'" }) -join ", "
 Write-Host ""
 Write-Host "DONE! Next steps:" -ForegroundColor Cyan
 Write-Host "  1. Run 'START_AI_SHELL.cmd' to sign in / import cookies for Gemini & ChatGPT (1 time only)."
-Write-Host "  2. Run 'ai-cli status --start' or 'ai-cli warm all' to verify."
-Write-Host "  3. Restart your AI coding agent (Antigravity / Claude Code / Codex) to pick up the 'ai-web-shell' skill."
+Write-Host "  2. Run 'ai-cli status --start' or 'ai-cli colab usage --all' to verify."
+Write-Host "  3. Restart your AI coding agent (Antigravity / Claude Code / Codex) to pick up $InstalledNames."

@@ -4,6 +4,7 @@ const path = require("node:path");
 const { WorkerManager: GeminiWorkerManager } = require("./providers/gemini_manager");
 const { ChatGPTWorkerManager } = require("./providers/chatgpt_manager");
 const { AIStudioTTSManager } = require("./providers/aistudio_tts_manager");
+const { ColabRuntimeManager } = require("./providers/colab_manager");
 const { GEMINI_APP_URL } = require("./providers/gemini_selectors");
 const { CHATGPT_HOME_URL } = require("./providers/chatgpt_selectors");
 const { startLoopbackServer } = require("./loopback_server");
@@ -98,6 +99,9 @@ if (!gotLock) {
         const m = new AIStudioTTSManager(partition, outDirFor("tts", account), envNum("AISTUDIO_MIN_INTERVAL_MS", 3500), { ...sharedOpts });
         m.windowTitle = `AI Studio${titleSuffix(account)}`;
         return m;
+      },
+      colab: ({ account, partition }) => {
+        return new ColabRuntimeManager(partition, outDirFor("colab", account), { accountName: account });
       },
     });
     // Eagerly create default-account managers (windows stay lazy) — same behaviour as before multi-account.
@@ -353,7 +357,7 @@ if (!gotLock) {
 
     const icon = nativeImage.createFromPath(path.join(path.dirname(__dirname), "assets", "icon.png"));
     tray = new Tray(icon);
-    tray.setToolTip("AI Web Shell (Gemini Ultra + AI Studio + ChatGPT — multi-account)");
+    tray.setToolTip("AI Web Shell (AI Studio · OpenAI /v1 · Gemini · ChatGPT · Colab GPU · TTS)");
 
     loopback = await startLoopbackServer({
       port: LOOPBACK_PORT,

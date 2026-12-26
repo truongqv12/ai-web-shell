@@ -26,6 +26,7 @@ const ACCOUNT_NAME_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 const PROVIDER_FAMILY = {
   gemini: "google",
   aistudio: "google",
+  colab: "google",
   chatgpt: "chatgpt",
 };
 

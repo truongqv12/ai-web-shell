@@ -1,6 +1,6 @@
 ﻿param(
     [switch]$Zip,
-    [string]$Version = "1.2.9"
+    [string]$Version = "1.3.0"
 )
 
 $ErrorActionPreference = "Stop"
@@ -50,6 +50,7 @@ New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\gemini") -Force |
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\chatgpt") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\packs") -Force | Out-Null
 New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\tts") -Force | Out-Null
+New-Item -ItemType Directory -Path (Join-Path $OutDir "outputs\colab") -Force | Out-Null
 
 Copy-Item -Path (Join-Path $ShellDir "src\*") -Destination (Join-Path $AppDir "src") -Recurse -Force
 Copy-Item -Path (Join-Path $ShellDir "assets\*") -Destination (Join-Path $AppDir "assets") -Recurse -Force
@@ -95,10 +96,15 @@ if (Test-Path $InstallerSrc) {
     Copy-Item -Path $InstallerSrc -Destination (Join-Path $OutDir "install.ps1") -Force
 }
 
-$SkillSrc = Join-Path $ShellDir "skills\ai-web-shell\SKILL.md"
-$SkillDstDir = Join-Path $OutDir "skills\ai-web-shell"
-New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
-Copy-Item -LiteralPath $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
+$SkillsSrcRoot = Join-Path $ShellDir "skills"
+foreach ($skillDir in (Get-ChildItem -LiteralPath $SkillsSrcRoot -Directory -ErrorAction Stop | Sort-Object Name)) {
+    $SkillSrc = Join-Path $skillDir.FullName "SKILL.md"
+    if (Test-Path $SkillSrc) {
+        $SkillDstDir = Join-Path $OutDir ("skills\" + $skillDir.Name)
+        New-Item -ItemType Directory -Path $SkillDstDir -Force | Out-Null
+        Copy-Item -LiteralPath $SkillSrc -Destination (Join-Path $SkillDstDir "SKILL.md") -Force
+    }
+}
 
 $PortableReadme = @"
 === AI Web Shell v$Version (Unified Portable CLI — Gemini Ultra + ChatGPT Projects) ===

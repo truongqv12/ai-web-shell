@@ -125,7 +125,7 @@ async function ensureShellRunning(hidden = true) {
 
 function parseArgs(argv) {
   const positional = [];
-  const opts = { files: [], packPaths: [], include: [], ignore: [] };
+  const opts = { files: [], packPaths: [], include: [], ignore: [], uploads: [], downloads: [], installs: [], scriptArgs: [] };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === "-h" || a === "--help") opts.help = true;
@@ -207,6 +207,18 @@ function parseArgs(argv) {
     else if (a === "--evict") opts.evict = true;
     else if (a === "--recreate") opts.recreate = true;
     else if (a === "--start") opts.autoStart = true;
+    else if (a === "--gpu") opts.gpu = argv[++i];
+    else if (a === "--tpu") opts.tpu = argv[++i];
+    else if (a === "--high-mem") opts.highMem = true;
+    else if (a === "--keep") opts.keep = true;
+    else if (a === "--code") opts.code = argv[++i];
+    else if (a === "--bash") opts.bash = argv[++i];
+    else if (a === "--upload") opts.uploads.push(argv[++i]);
+    else if (a === "--download") opts.downloads.push(argv[++i]);
+    else if (a === "--install") opts.installs.push(argv[++i]);
+    else if (a === "--arg" || a === "--args") opts.scriptArgs.push(argv[++i]);
+    else if (a === "--endpoint") opts.endpoint = argv[++i];
+    else if (a === "--log-file") opts.logFile = argv[++i];
     else if (!a.startsWith("-")) positional.push(a);
     else throw new Error(`Unknown flag: ${a}`);
   }
@@ -271,7 +283,7 @@ function resolveChatTarget(rawTarget) {
   return (rec && rec.chat_url) || q;
 }
 
-const ACCOUNT_ENV = { gemini: "AI_GEMINI_ACCOUNT", aistudio: "AI_GEMINI_ACCOUNT", chatgpt: "AI_CHATGPT_ACCOUNT" };
+const ACCOUNT_ENV = { gemini: "AI_GEMINI_ACCOUNT", aistudio: "AI_GEMINI_ACCOUNT", colab: "AI_GEMINI_ACCOUNT", chatgpt: "AI_CHATGPT_ACCOUNT" };
 
 /**
  * Account to use for a provider call:
@@ -343,6 +355,7 @@ Usage:
   ai-cli <global-cmd> [options]
   ai-cli gemini <cmd> [options]
   ai-cli aistudio <cmd> [options]
+  ai-cli colab <cmd> [options]
   ai-cli chatgpt <cmd> [options]
   ai-cli openai <status|start|stop|key|autostart|fallback>
   ai-cli tts [subcmd|text] [options]
@@ -409,6 +422,23 @@ TTS Commands ($0 Speech Generation — AI Studio 2,000+ voices / ChatGPT 9 voice
                                                    Batch render multi-scene/multi-speaker script with SHA-256 resume,
                                                    auto retry/multi-account quota rotation, timeline.json & FFmpeg concat
   tts show | hide | status | warm | purge          Control lazy-load AI Studio TTS window (e.g. open Voice Design)
+
+Google Colab GPU/CPU Commands (uses saved Google accounts — 0 re-login, 0 MB idle RAM):
+  colab usage [--all] [--account x]                Show Compute Units balance, burn rate & active VMs (--all = every Google account)
+  colab status | sessions [--account x]            List active Colab runtimes on the account
+  colab new [--gpu t4|l4|a100|h100|cpu] [--tpu v5e1|v6e1] [--high-mem] [--no-rotate]
+                                                   Allocate (or reuse) a Colab runtime (auto-rotates Google accounts on quota error)
+  colab run [--gpu t4] [--high-mem] [--keep] (--script job.py | --code "..." | --bash "...")
+            [--upload local[:remote] ...] [--download remote ...] [--install "pkg1 pkg2"] [--out <dir>] [--timeout 300]
+                                                   One-shot GPU job: allocate VM -> upload files/dirs -> install -> run -> download
+                                                   outputs -> AUTO-DELETE VM on exit (0 CU leak unless --keep)
+  colab exec (--script job.py | --code "..." | --bash "...") [--out <dir>] [--log-file <file>] [--timeout 300]
+                                                   Execute code on an existing kept runtime (kernel state persists across calls)
+  colab ls [remote_path]                           List files on the active Colab VM (defaults to /content)
+  colab upload <local_file_or_dir> [remote_path]   Upload file (auto-chunked >4MB) or recursive folder to Colab VM
+  colab download <remote_file_or_dir> [local_path] Download file or recursive folder from Colab VM
+  colab rm <remote_path>                           Delete file on the Colab VM
+  colab stop [--endpoint <id>]                     Disconnect & delete runtime(s) immediately (0 CU burn)
 
 Provider Commands (ai-cli <gemini|chatgpt> <cmd>):
   status [--start]                                 Check provider login, durability & window state
@@ -986,6 +1016,189 @@ async function main() {
         if (opts.autoStart) await ensureShellRunning(true);
         out = !(await isShellAlive()) ? { running: false, port: PORT, idle_ram_mb: 0 } : { running: true, ...(await httpJson("GET", "/health", null, 5000)) };
         break;
+      case "colab": {
+        const sub = String(positional[0] || "usage").toLowerCase();
+        await ensureShellRunning(true);
+
+        const resolveGoogleAccounts = async () => {
+          const primary = resolveAccount("colab", opts);
+          if (opts.noRotate) return primary ? [primary] : [];
+          try {
+            const accRes = await httpJson("GET", "/accounts?provider=gemini", null, 8000);
+            const famObj = accRes?.families?.google || (accRes?.accounts ? accRes : null);
+            const list = Array.isArray(famObj?.accounts) ? famObj.accounts : [];
+            const defName = String(famObj?.default || "").trim().toLowerCase();
+            const ordered = [];
+            if (primary) ordered.push(primary);
+            else if (defName) ordered.push(defName);
+            for (const a of list) {
+              const n = String(a?.name || "").trim().toLowerCase();
+              if (n && !ordered.includes(n)) ordered.push(n);
+            }
+            return ordered;
+          } catch {
+            return primary ? [primary] : [];
+          }
+        };
+
+        const callColabWithRotate = async (route, body, timeoutMs) => {
+          const candidates = await resolveGoogleAccounts();
+          const list = candidates.length > 0 ? candidates : [resolveAccount("colab", opts)];
+          let lastErr = null;
+          for (let ci = 0; ci < list.length; ci++) {
+            try {
+              return await httpJson("POST", route, { account: list[ci], ...body }, timeoutMs);
+            } catch (err) {
+              lastErr = err;
+              const msg = err instanceof Error ? err.message : String(err);
+              const isRotatable = /COLAB_QUOTA_OR_UNAVAILABLE|COLAB_TOO_MANY_RUNTIMES|\b429\b|quota|AUTH_REQUIRED/i.test(msg);
+              if (!isRotatable || ci >= list.length - 1) throw err;
+            }
+          }
+          throw lastErr;
+        };
+
+        if (sub === "usage") {
+          if (opts.all) {
+            const accs = await resolveGoogleAccounts();
+            const results = {};
+            for (const a of accs) {
+              results[a] = await httpJson("GET", withAccountQuery("/api/colab/usage", a), null, 20000).catch((e) => ({
+                ok: false,
+                account: a,
+                error: e.message,
+              }));
+            }
+            out = { ok: true, provider: "colab", accounts: results };
+          } else {
+            out = await httpJson("GET", withAccountQuery("/api/colab/usage", resolveAccount("colab", opts)), null, 20000);
+          }
+          break;
+        }
+        if (sub === "status" || sub === "sessions" || sub === "list") {
+          const acc = resolveAccount("colab", opts);
+          const [health, assignments] = await Promise.all([
+            httpJson("GET", withAccountQuery("/api/colab/health", acc), null, 10000),
+            httpJson("GET", withAccountQuery("/api/colab/assignments", acc), null, 15000).catch((e) => ({ ok: false, error: e.message })),
+          ]);
+          out = { ...health, server_assignments: assignments };
+          break;
+        }
+        if (sub === "new" || sub === "assign") {
+          out = await callColabWithRotate(
+            "/api/colab/assign",
+            { gpu: opts.gpu || "", tpu: opts.tpu || "", high_mem: Boolean(opts.highMem), reuse: !opts.recreate },
+            120000
+          );
+          break;
+        }
+        if (sub === "stop" || sub === "unassign") {
+          out = await httpJson(
+            "POST",
+            "/api/colab/unassign",
+            { account: resolveAccount("colab", opts), endpoint: opts.endpoint || positional[1] || "" },
+            30000
+          );
+          break;
+        }
+        if (sub === "ls") {
+          out = await httpJson(
+            "POST",
+            "/api/colab/ls",
+            { account: resolveAccount("colab", opts), path: positional[1] || "content" },
+            30000
+          );
+          break;
+        }
+        if (sub === "upload") {
+          const localPath = positional[1] || opts.uploads[0];
+          const remotePath = positional[2] || "";
+          if (!localPath) throw new Error("Usage: ai-cli colab upload <local_file_or_dir> [remote_path]");
+          out = await httpJson(
+            "POST",
+            "/api/colab/upload",
+            { account: resolveAccount("colab", opts), local_path: path.resolve(localPath), remote_path: remotePath },
+            600000
+          );
+          break;
+        }
+        if (sub === "download") {
+          const remotePath = positional[1] || opts.downloads[0];
+          const localPath = positional[2] || opts.outDir || "";
+          if (!remotePath) throw new Error("Usage: ai-cli colab download <remote_file_or_dir> [local_path]");
+          out = await httpJson(
+            "POST",
+            "/api/colab/download",
+            { account: resolveAccount("colab", opts), remote_path: remotePath, local_path: localPath ? path.resolve(localPath) : "" },
+            600000
+          );
+          break;
+        }
+        if (sub === "rm") {
+          const remotePath = positional[1];
+          if (!remotePath) throw new Error("Usage: ai-cli colab rm <remote_path>");
+          out = await httpJson(
+            "POST",
+            "/api/colab/rm",
+            { account: resolveAccount("colab", opts), remote_path: remotePath },
+            30000
+          );
+          break;
+        }
+        if (sub === "exec") {
+          const scriptPath = opts.script || (positional[1] && fs.existsSync(path.resolve(positional[1])) ? positional[1] : "");
+          const code = opts.code || (!scriptPath && !opts.bash ? positional.slice(1).join(" ").trim() : "");
+          const tSec = Number(opts.timeoutSec || 300);
+          out = await httpJson(
+            "POST",
+            "/api/colab/exec",
+            {
+              account: resolveAccount("colab", opts),
+              code,
+              script_path: scriptPath ? path.resolve(scriptPath) : "",
+              script_args: opts.scriptArgs,
+              bash: opts.bash || "",
+              out_dir: opts.outDir ? path.resolve(opts.outDir) : "",
+              log_file: opts.logFile ? path.resolve(opts.logFile) : "",
+              timeout_sec: tSec,
+            },
+            (tSec + 180) * 1000
+          );
+          break;
+        }
+        if (sub === "run") {
+          const scriptPath = opts.script || (positional[1] && fs.existsSync(path.resolve(positional[1])) ? positional[1] : "");
+          const code = opts.code || (!scriptPath && !opts.bash ? positional.slice(1).join(" ").trim() : "");
+          const tSec = Number(opts.timeoutSec || 300);
+          out = await callColabWithRotate(
+            "/api/colab/run",
+            {
+              gpu: opts.gpu || "",
+              tpu: opts.tpu || "",
+              high_mem: Boolean(opts.highMem),
+              keep: Boolean(opts.keep),
+              code,
+              script_path: scriptPath ? path.resolve(scriptPath) : "",
+              script_args: opts.scriptArgs,
+              bash: opts.bash || "",
+              install: opts.installs,
+              uploads: opts.uploads.map((u) => {
+                const colonIdx = u.indexOf(":", 2);
+                if (colonIdx > 2 && !u.slice(colonIdx + 1).startsWith("\\")) {
+                  return { local: path.resolve(u.slice(0, colonIdx)), remote: u.slice(colonIdx + 1) };
+                }
+                return { local: path.resolve(u), remote: "" };
+              }),
+              downloads: opts.downloads,
+              out_dir: opts.outDir ? path.resolve(opts.outDir) : "",
+              timeout_sec: tSec,
+            },
+            (tSec + 300) * 1000
+          );
+          break;
+        }
+        throw new Error(`Unknown colab subcommand '${sub}'. Use: usage, status, new, run, exec, ls, upload, download, rm, stop`);
+      }
       case "openai": {
         const sub = String(positional[0] || "status").toLowerCase();
         if (sub === "start" || sub === "on" || sub === "enable") {

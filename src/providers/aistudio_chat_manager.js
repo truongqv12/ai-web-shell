@@ -1577,8 +1577,9 @@ class AIStudioChat {
         qErr.streamedAny = streamedAny;
         throw qErr;
       }
-      throw new AIStudioError("AISTUDIO_EMPTY_RESPONSE", `${alert || "no text"} (raw: ${body.slice(0, 200)})`, {
-        retryable: !streamedAny,
+      const thoughtNote = parsed.thoughts ? ` [thoughts_chars=${parsed.thoughts.length}, no final text]` : "";
+      throw new AIStudioError("AISTUDIO_EMPTY_RESPONSE", `${alert || "no text"}${thoughtNote} (raw: ${body.slice(0, 200)})`, {
+        retryable: !streamedAny || !parsed.text,
       });
     }
 
@@ -1777,11 +1778,12 @@ class AIStudioChat {
                 opts.onRetryBeforeStream({ reason: e.code, attempt: i + 1 });
               } catch {}
             }
-            if (/UNRESPONSIVE|UI_CHANGED|PERMISSION_DENIED|GRPC_3/.test(e.code)) {
+            if (/UNRESPONSIVE|UI_CHANGED|PERMISSION_DENIED|GRPC_3|EMPTY_RESPONSE/.test(e.code)) {
               await slot.dispose();
               this.owner.rendererRecycles = (this.owner.rendererRecycles || 0) + 1;
             }
-            await abortableDelay([1500, 4000, 8000, 15000, 20000][Math.max(0, i - quotaRetriesUsed)] || 20000, opts.signal);
+            const delayLadder = e.code === "AISTUDIO_GRPC_14" ? [4000, 10000, 20000, 30000, 40000] : [1500, 4000, 8000, 15000, 20000];
+            await abortableDelay(delayLadder[Math.max(0, i - quotaRetriesUsed)] || delayLadder[delayLadder.length - 1], opts.signal);
           }
         }
         throw new Error("unreachable");

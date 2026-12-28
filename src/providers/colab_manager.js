@@ -282,12 +282,15 @@ class ColabRuntimeManager {
     const assignments = Array.isArray(listed?.assignments) ? listed.assignments : [];
     const balance = Number(ccu?.currentBalance ?? 0);
     const rate = Number(ccu?.consumptionRateHourly ?? 0);
+    const liveCount = assignments.length;
+    const cachedCount = ccu?.assignmentsCount != null ? Number(ccu.assignmentsCount) : liveCount;
     return {
       ok: true,
       provider: "colab",
       balance_cu: Math.round(balance * 100) / 100,
-      burn_rate_cu_per_hour: Math.round(rate * 100) / 100,
-      active_assignments: Number(ccu?.assignmentsCount ?? assignments.length),
+      burn_rate_cu_per_hour: liveCount > 0 ? Math.round(rate * 100) / 100 : 0,
+      active_assignments: liveCount,
+      ...(cachedCount !== liveCount ? { cached_assignments_count: cachedCount } : {}),
       assignments: assignments.map((a) => ({
         endpoint: a.endpoint,
         accelerator: a.accelerator || "NONE",

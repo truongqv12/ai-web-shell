@@ -788,30 +788,68 @@ async function runProviderCmd(provider, cmd, positional, opts) {
       const isCarbonModel = provider === "aistudio" && /\bcarbon\b/i.test(String(resolvedModel || ""));
       const tSec = Number(opts.timeoutSec || (mode === "deep_research" ? 600 : mode === "video" ? 360 : isCarbonModel ? 360 : 180));
       await ensureShellRunning(true);
-      const res = await call(
+      const runPayload = {
+        prompt,
+        mode,
+        files,
+        model: resolvedModel,
+        effort: opts.effort !== undefined ? opts.effort : defs.effort,
+        project: opts.project || "",
+        chat_url: resolveChatTarget(opts.chatUrl || ""),
+        continue_chat: Boolean(opts.continueChat),
+        output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
+        timeout_sec: tSec,
+        ...(opts.rpcTimeoutSec ? { rpc_timeout_sec: opts.rpcTimeoutSec } : {}),
+        dry_run: Boolean(opts.dryRun),
+        tag: opts.tag || "",
+        auto_approve: opts.noAutoApprove ? false : true,
+        system: resolveSystem(opts),
+        grounding: opts.grounding === undefined ? null : opts.grounding,
+        retries: opts.retries,
+      };
+      let res = await call(
         "POST",
         opts.dryRun ? `${api}/submit` : `${api}/run`,
-        {
-          prompt,
-          mode,
-          files,
-          model: resolvedModel,
-          effort: opts.effort !== undefined ? opts.effort : defs.effort,
-          project: opts.project || "",
-          chat_url: resolveChatTarget(opts.chatUrl || ""),
-          continue_chat: Boolean(opts.continueChat),
-          output_dir: opts.outDir ? path.resolve(opts.outDir) : "",
-          timeout_sec: tSec,
-          ...(opts.rpcTimeoutSec ? { rpc_timeout_sec: opts.rpcTimeoutSec } : {}),
-          dry_run: Boolean(opts.dryRun),
-          tag: opts.tag || "",
-          auto_approve: opts.noAutoApprove ? false : true,
-          system: resolveSystem(opts),
-          grounding: opts.grounding === undefined ? null : opts.grounding,
-          retries: opts.retries,
-        },
+        runPayload,
         (tSec + 180) * 1000
       ).catch((err) => ({ ok: false, error: err instanceof Error ? err.message : String(err) }));
+
+      // Auto-rotate registered Google accounts on aistudio Drive upload quota / 429 / GRPC_14 / AUTH_REQUIRED
+      // (unless --account was explicitly pinned, --no-rotate was set, or continuing an existing chat).
+      const canRotateAiStudio =
+        provider === "aistudio" &&
+        !opts.dryRun &&
+        !opts.noRotate &&
+        !opts.account &&
+        !runPayload.chat_url &&
+        !runPayload.continue_chat &&
+        res &&
+        res.ok === false &&
+        !res.timed_out &&
+        /AISTUDIO_UPLOAD_FAILED|exceeded quota|QUOTA_EXHAUSTED|RESOURCE_EXHAUSTED|AISTUDIO_GRPC_14|AUTH_REQUIRED|\b429\b/i.test(String(res.error || res.error_code || ""));
+      if (canRotateAiStudio) {
+        try {
+          const accRes = await httpJson("GET", "/accounts?provider=gemini", null, 8000);
+          const famObj = accRes?.families?.google || (accRes?.accounts ? accRes : null);
+          const list = Array.isArray(famObj?.accounts) ? famObj.accounts : [];
+          const tried = new Set([String(res.account || resolveAccount("aistudio", opts) || famObj?.default || "").toLowerCase()].filter(Boolean));
+          const rotatedFrom = [{ account: [...tried][0] || "default", error: res.error || res.error_code }];
+          for (const a of list) {
+            const nextAcct = String(a?.name || "").trim().toLowerCase();
+            if (!nextAcct || tried.has(nextAcct)) continue;
+            tried.add(nextAcct);
+            const r2 = await httpJson("POST", `${api}/run`, { account: nextAcct, ...runPayload }, (tSec + 180) * 1000)
+              .catch((err) => ({ ok: false, account: nextAcct, error: err instanceof Error ? err.message : String(err) }));
+            if (r2 && r2.ok !== false) {
+              res = { ...r2, rotated_from: rotatedFrom };
+              break;
+            }
+            rotatedFrom.push({ account: nextAcct, error: r2?.error || r2?.error_code || "unknown error" });
+            res = r2;
+            if (r2?.timed_out) break;
+          }
+        } catch {}
+      }
       // Cross-provider failover (--fallback aistudio,gemini,chatgpt): on a hard error (not a timeout —
       // timed-out jobs keep running and are resumable), retry the same prompt on the next provider.
       const chain = String(opts.fallback || "").split(",").map((x) => x.trim().toLowerCase()).filter((x) => x && x !== provider);

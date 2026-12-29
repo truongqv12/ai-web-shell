@@ -46,6 +46,9 @@ function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+// If "Stop" never appears this long after clicking Run, the click was swallowed and Run is clicked once more.
+const RUN_RECLICK_AFTER_MS = 10000;
+
 function round1(n) {
   return Math.round(n * 10) / 10;
 }
@@ -855,22 +858,29 @@ class AIStudioTTSManager {
         )
         .catch(() => "");
 
-      const clickedRun = await wc.executeJavaScript(
-        `(() => {
-          const btn = Array.from(document.querySelectorAll('button'))
-            .find(b => !b.disabled && b.getBoundingClientRect().width > 0 && /^run\\b/i.test((b.innerText || '').trim()));
-          if (!btn) return false;
-          btn.click();
-          return true;
-        })()`,
-        true
-      );
+      // An enabled "Run" button only exists while nothing is generating (it turns into "Stop"), so clicking it
+      // again can never start a second generation on top of a running one.
+      const clickRun = () =>
+        wc.executeJavaScript(
+          `(() => {
+            const btn = Array.from(document.querySelectorAll('button'))
+              .find(b => !b.disabled && b.getBoundingClientRect().width > 0 && /^run\\b/i.test((b.innerText || '').trim()));
+            if (!btn) return false;
+            btn.click();
+            return true;
+          })()`,
+          true
+        );
+      const clickedRun = await clickRun();
       if (!clickedRun) throw new Error("Could not find enabled 'Run' button in AI Studio TTS editor");
 
       const timeoutMs = Math.max(15, Number(timeout_sec) || 90) * 1000;
       const deadline = Date.now() + timeoutMs;
       let sawRunning = false;
       let audioRes = null;
+      let reclicks = 0;
+      let lastAlerts = [];
+      const runClickedAt = Date.now();
       await delay(1800);
 
       while (Date.now() < deadline) {
@@ -918,22 +928,57 @@ class AIStudioTTSManager {
           )
           .catch(() => ({ state: "pending", alerts: [] }));
 
+        if (probe.alerts && probe.alerts.length > 0) lastAlerts = probe.alerts;
         if (probe.state === "running") {
           sawRunning = true;
         } else if (probe.state === "done" && probe.b64) {
           audioRes = probe;
           break;
-        } else if (sawRunning && probe.alerts && probe.alerts.length > 0) {
+        } else if (probe.alerts && probe.alerts.length > 0) {
           const errMsg = probe.alerts.join(" | ");
-          if (/quota|limit|exceeded|error|failed|blocked/i.test(errMsg)) {
+          if (/quota|limit|exceeded|error|failed|blocked/i.test(errMsg) && (sawRunning || reclicks > 0)) {
             throw new Error(`AISTUDIO_TTS_ERROR: ${errMsg}`);
           }
+        }
+
+        // Run was clicked but generation never started (no "Stop" seen): the click was swallowed, so click again once.
+        if (
+          !sawRunning &&
+          probe.state === "pending" &&
+          reclicks < 1 &&
+          Date.now() - runClickedAt > RUN_RECLICK_AFTER_MS
+        ) {
+          reclicks++;
+          await clickRun().catch(() => false);
+          await delay(1800);
+          continue;
         }
         await delay(900);
       }
 
       if (!audioRes || !audioRes.b64) {
-        throw new Error(`AI Studio TTS timed out after ${Math.round(timeoutMs / 1000)}s (saw_running=${sawRunning})`);
+        const pageText = await wc
+          .executeJavaScript(
+            `(() => Array.from(document.querySelectorAll('.cdk-overlay-container [role="dialog"], .cdk-overlay-container mat-dialog-container, .mat-mdc-snack-bar-container, [role="alert"]'))
+              .map(el => (el.innerText || '').replace(/\\s+/g, ' ').trim()).filter(Boolean).join(' | ').slice(0, 400))()`,
+            true
+          )
+          .catch(() => "");
+        const runBtn = await wc
+          .executeJavaScript(
+            `(() => { const b = Array.from(document.querySelectorAll('button')).find(x => x.getBoundingClientRect().width > 0 && /^(run|stop)\\b/i.test((x.innerText || '').trim())); return b ? ((b.innerText || '').trim().split(/\\s+/)[0] + (b.disabled ? ' (disabled)' : '')) : 'none'; })()`,
+            true
+          )
+          .catch(() => "unknown");
+        const diag = [
+          `saw_running=${sawRunning}`,
+          `reclicks=${reclicks}`,
+          `button=${runBtn}`,
+          pageText ? `page="${pageText}"` : lastAlerts.length ? `alerts="${lastAlerts.join(" | ").slice(0, 300)}"` : "",
+        ]
+          .filter(Boolean)
+          .join(", ");
+        throw new Error(`AI Studio TTS timed out after ${Math.round(timeoutMs / 1000)}s (${diag})`);
       }
 
       const buf = Buffer.from(audioRes.b64, "base64");

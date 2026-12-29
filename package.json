@@ -1,6 +1,6 @@
 {
   "name": "ai-web-shell",
-  "version": "1.3.2",
+  "version": "1.3.3",
   "description": "Unified Single-Binary Portable AI Web Shell & CLI for Google AI Studio, OpenAI /v1 Gateway, Gemini Ultra, ChatGPT Projects, Headless Google Colab GPU, and $0 Multi-Engine TTS",
   "main": "src/main.js",
   "private": true,
